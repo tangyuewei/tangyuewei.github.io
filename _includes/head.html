@@ -6,9 +6,9 @@
   <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
 
-  {% comment %}AdSense 政策守卫：仅在原创内容页投放广告；聚合/稀薄页加 noindex{% endcomment %}
+  {% comment %}AdSense 政策守卫：广告只投原创文章正文页。首页是文章摘要聚合页，按「复制内容」条款同样不投；聚合/稀薄页加 noindex{% endcomment %}
   {% assign _ad_ok = false %}
-  {% if page.layout == 'post' or page.url == '/' or page.url == '/index.html' %}
+  {% if page.layout == 'post' %}
   {% assign _ad_ok = true %}
   {% endif %}
   {% if page.noindex %}
@@ -30,10 +30,8 @@
   <meta name="hour-prompt" content="{{ site.data.locales[lang].post.timeago.hour }}">
   <meta name="minute-prompt" content="{{ site.data.locales[lang].post.timeago.minute }}">
   <meta name="justnow-prompt" content="{{ site.data.locales[lang].post.timeago.just_now }}">
-  {% if _ad_ok %}
-  <!--  谷歌广告位-->
+  <!-- AdSense 账号归属验证：仅用于站点校验，不投放广告；首页保留以便审核爬虫确认站点 -->
   <meta name="google-adsense-account" content="ca-pub-8206366799920052">
-  {% endif %}
 
   {% if site.google_analytics.pv.proxy_endpoint %}
   <meta name="pv-proxy-endpoint" content="{{ site.google_analytics.pv.proxy_endpoint }}">
