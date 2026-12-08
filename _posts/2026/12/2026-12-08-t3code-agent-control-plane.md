@@ -1,7 +1,7 @@
 ---
 title: "t3code：把 Agent 收进控制台"
 author: 唐悦玮
-date: 2026-12-08 11:05:00 +0800
+date: 2026-12-08 09:05:00 +0800
 categories: [AI编程, 工程实践]
 tags: [t3code, Coding Agent, Claude Code, 远程协作, 权限管理]
 pin: false
