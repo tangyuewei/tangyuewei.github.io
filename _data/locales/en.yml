@@ -18,6 +18,7 @@ tabs:
   #old: Old
   nav: navigation
   zhanbu: Zhanbu
+  tools: Tools
 
 # the text displayed in the search bar & search results
 search:

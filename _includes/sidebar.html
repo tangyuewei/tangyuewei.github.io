@@ -37,6 +37,14 @@
         <span>{{ site.data.locales[lang].tabs.home | upcase }}</span>
       </a>
     </li>
+    <!-- tools -->
+    <li class="nav-item">
+      <a href="https://tools.tangyuewei.com/" class="nav-link" target="_blank" rel="noopener noreferrer"
+        aria-label="TywKit 工具站">
+        <i class="fa-fw fas fa-wrench ml-xl-3 mr-xl-3 unloaded"></i>
+        <span>{{ site.data.locales[lang].tabs.tools | default: '工具站' | upcase }}</span>
+      </a>
+    </li>
     <!-- the real tabs -->
     {% for tab in site.tabs %}
     {% unless tab.hidden %}
