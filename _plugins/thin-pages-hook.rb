@@ -13,7 +13,7 @@
 # jekyll-sitemap 也会把它们输出。因此必须连 site.documents 一起处理，否则
 # /tags/ /categories/ 索引页与带 noindex 的 tab 页仍会留在 sitemap 里。
 Jekyll::Hooks.register :site, :pre_render do |site, _payload|
-  thin_prefixes = %w[/tags/ /categories/ /moments/page /assets/photo-lab/].freeze
+  thin_prefixes = %w[/tags/ /categories/ /page /assets/photo-lab/].freeze
   thin_exact = %w[/archives/ /tags/ /categories/].freeze
 
   (site.pages + site.documents).each do |doc|

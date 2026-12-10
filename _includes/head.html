@@ -16,7 +16,7 @@
   {% endif %}
 
   {% assign _thin = false %}
-  {% if page.url contains '/tags/' or page.url contains '/categories/' or page.url contains '/moments/page' or page.url == '/archives/' or page.noindex %}
+  {% if page.url contains '/tags/' or page.url contains '/categories/' or page.url contains '/page' or page.url == '/archives/' or page.noindex %}
   {% assign _thin = true %}
   {% endif %}
   {% if _thin %}
