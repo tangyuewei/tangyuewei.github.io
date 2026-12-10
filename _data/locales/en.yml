@@ -19,6 +19,7 @@ tabs:
   nav: navigation
   zhanbu: Zhanbu
   tools: Tools
+  game: Games
 
 # the text displayed in the search bar & search results
 search:
