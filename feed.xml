@@ -1,0 +1,1633 @@
+<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom" xml:lang="zh-CN"><generator uri="https://jekyllrb.com/" version="4.2.2">Jekyll</generator><link href="https://tangyuewei.com/feed.xml" rel="self" type="application/atom+xml" /><link href="https://tangyuewei.com/" rel="alternate" type="text/html" hreflang="zh-CN" /><updated>2026-12-12T12:24:19+08:00</updated><id>https://tangyuewei.com/feed.xml</id><title type="html">唐悦玮</title><subtitle>不以物喜，不以己悲。努力只是一种生活方式，先敬业，再乐业。</subtitle><entry><title type="html">Spring Boot 4.2 前缀丢了</title><link href="https://tangyuewei.com/posts/spring-boot-4-2-forwarded-prefix-lost/" rel="alternate" type="text/html" title="Spring Boot 4.2 前缀丢了" /><published>2026-12-12T14:14:42+08:00</published><updated>2026-12-12T14:14:42+08:00</updated><id>https://tangyuewei.com/posts/spring-boot-4-2-forwarded-prefix-lost</id><content type="html" xml:base="https://tangyuewei.com/posts/spring-boot-4-2-forwarded-prefix-lost/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：升级 Spring Boot 4.2 后，反代传来的 X-Forwarded-Prefix 默认被忽略，生成的链接丢掉 /app 前缀。本地用 4.1.3 与 4.2.0 对照实测，给出恢复配置，以及两个启动失败的属性组合。</p>
+</blockquote>
+
+<p>服务挂在反代的 <code class="language-plaintext highlighter-rouge">/app</code> 下，页面里生成的链接却指向根路径。点进去是 404，日志里一行异常都没有。</p>
+
+<p>升级到 Spring Boot 4.2 之后，这种事不需要你改一行代码就会发生。根因是一个默认值：4.2 不再默认读取 <code class="language-plaintext highlighter-rouge">X-Forwarded-Prefix</code>。</p>
+
+<p>恢复的办法是显式打开它，但要注意，在 Tomcat 上配错位置会让应用直接起不来。下面是本地对照实测。</p>
+
+<h2 id="先看同一条请求的两个结果">先看同一条请求的两个结果</h2>
+
+<p>做法很笨但有效：同一个 Controller 打成两个 jar，一个用 4.1.3，一个用 4.2.0，Java 25，内置 Tomcat。</p>
+
+<p>接口返回三样东西：请求上下文路径、请求 URL、以及用 <code class="language-plaintext highlighter-rouge">ServletUriComponentsBuilder</code> 生成的链接。</p>
+
+<p>请求带上反代会发的四个头：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre>curl <span class="nt">-H</span> <span class="s1">'X-Forwarded-Host: shop.example.com'</span> <span class="se">\</span>
+     <span class="nt">-H</span> <span class="s1">'X-Forwarded-Proto: https'</span> <span class="se">\</span>
+     <span class="nt">-H</span> <span class="s1">'X-Forwarded-Port: 443'</span> <span class="se">\</span>
+     <span class="nt">-H</span> <span class="s1">'X-Forwarded-Prefix: /app'</span> <span class="se">\</span>
+     http://127.0.0.1:18080/probe
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<table>
+  <thead>
+    <tr>
+      <th>版本与配置</th>
+      <th>contextPath</th>
+      <th>生成的链接</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>4.1.3，旧属性 framework</td>
+      <td><code class="language-plaintext highlighter-rouge">/app</code></td>
+      <td><code class="language-plaintext highlighter-rouge">https://shop.example.com/app/next</code></td>
+    </tr>
+    <tr>
+      <td>4.2.0，未开启转发处理</td>
+      <td>空</td>
+      <td><code class="language-plaintext highlighter-rouge">http://127.0.0.1:18080/next</code></td>
+    </tr>
+    <tr>
+      <td>4.2.0，新属性 framework</td>
+      <td>空</td>
+      <td><code class="language-plaintext highlighter-rouge">https://shop.example.com/next</code></td>
+    </tr>
+    <tr>
+      <td>4.2.0，framework + use-prefix</td>
+      <td><code class="language-plaintext highlighter-rouge">/app</code></td>
+      <td><code class="language-plaintext highlighter-rouge">https://shop.example.com/app/next</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>第三行是关键。Host 和 Proto 都生效了，URL 已经变成 <code class="language-plaintext highlighter-rouge">https://shop.example.com</code>，只有前缀不见了。</p>
+
+<p>丢的到底是哪一步？往下看。</p>
+
+<p><img src="/imgs/202612/2026-12-12-spring-boot-4-2-forwarded-prefix-lost-diagram-1.png" alt="同一个请求头在 4.1.3、4.2.0 和恢复配置下的三种链接结果" /></p>
+
+<h2 id="前缀为什么没了">前缀为什么没了</h2>
+
+<p>4.2 把代理头属性挪到了 <code class="language-plaintext highlighter-rouge">server.request.header.forwarded.*</code> 下面。</p>
+
+<p>旧的 <code class="language-plaintext highlighter-rouge">server.forward-headers-strategy</code> 换成了 <code class="language-plaintext highlighter-rouge">strategy</code>，取值从 <code class="language-plaintext highlighter-rouge">native</code> 改成 <code class="language-plaintext highlighter-rouge">web-server</code>。</p>
+
+<p>另外还有 <code class="language-plaintext highlighter-rouge">framework</code> 和 <code class="language-plaintext highlighter-rouge">none</code>。</p>
+
+<p>新属性多了一个 <code class="language-plaintext highlighter-rouge">use-prefix</code>，默认是 false。第 3 行就是这个默认值的结果：过滤器认了域名和协议，却把 <code class="language-plaintext highlighter-rouge">X-Forwarded-Prefix</code> 丢在一边。</p>
+
+<p>那 4.1 为什么没事？4.1 的 framework 策略会把前缀叠进 <code class="language-plaintext highlighter-rouge">contextPath</code>，实测拿到的是 <code class="language-plaintext highlighter-rouge">/app</code>。</p>
+
+<p><code class="language-plaintext highlighter-rouge">ServletUriComponentsBuilder</code> 从 <code class="language-plaintext highlighter-rouge">contextPath</code> 拼链接，前缀自然就带上了。</p>
+
+<p>4.2 少掉这一段以后，链接、重定向的 Location、静态资源路径都从应用根开始算。</p>
+
+<p>浏览器拿到 <code class="language-plaintext highlighter-rouge">/next</code>，在反代上就成了 <code class="language-plaintext highlighter-rouge">https://shop.example.com/next</code>。</p>
+
+<p>真正能访问的只有 <code class="language-plaintext highlighter-rouge">/app/next</code>。</p>
+
+<p>这类故障不抛异常、不改状态码，只在用户点击的时候暴露出来。</p>
+
+<h2 id="恢复配置以及两个启动陷阱">恢复配置，以及两个启动陷阱</h2>
+
+<p>把前缀处理显式打开，配置是这样：</p>
+
+<div class="language-yaml highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+</pre></td><td class="rouge-code"><pre><span class="na">server</span><span class="pi">:</span>
+  <span class="na">request</span><span class="pi">:</span>
+    <span class="na">header</span><span class="pi">:</span>
+      <span class="na">forwarded</span><span class="pi">:</span>
+        <span class="na">strategy</span><span class="pi">:</span> <span class="s">framework</span>
+        <span class="na">use-prefix</span><span class="pi">:</span> <span class="no">true</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>加一行 <code class="language-plaintext highlighter-rouge">use-prefix</code> 就够了吗？不够。容器和属性都有边界，我试出来两个直接启动失败的组合。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>组合</th>
+      <th>启动结果</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>新旧 strategy 属性同时配置</td>
+      <td>失败：两个属性互斥</td>
+    </tr>
+    <tr>
+      <td>web-server + use-prefix（Tomcat）</td>
+      <td>失败：Tomcat 不支持前缀头</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>第一种情况的报错明确列出了互斥项：<code class="language-plaintext highlighter-rouge">server.forward-headers-strategy</code> 和 <code class="language-plaintext highlighter-rouge">server.request.header.forwarded.strategy</code>。</p>
+
+<p>这两个属性不能同时出现。配置中心里残留旧键，再在 <code class="language-plaintext highlighter-rouge">application.yml</code> 加新键，正好踩中。</p>
+
+<p>第二种情况的根因在容器层，报错原文如下：</p>
+
+<div class="language-text highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>Tomcat does not support RFC 7239 or 'prefix' forwarded header
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>Jetty 也不支持 <code class="language-plaintext highlighter-rouge">use-prefix</code>。要用前缀，走 <code class="language-plaintext highlighter-rouge">framework</code> 策略，让 Spring 的过滤器处理。</p>
+
+<p>还有一条容易漏：边缘代理必须清掉客户端伪造的转发头，否则你等于把生成外部链接的依据交给了请求方。</p>
+
+<h2 id="升级前怎么验">升级前怎么验</h2>
+
+<p>为什么本地跑不出这个问题？直连 18080 端口时根本没有 <code class="language-plaintext highlighter-rouge">X-Forwarded-*</code> 头。属性能观测到的输入是空的，前缀自然不会丢，也从来没被测过。</p>
+
+<p>所以验证要模拟反代，而不是只跑单测。我建议按这个顺序做：</p>
+
+<p>第一，抓一条线上请求，确认边缘代理发的是 <code class="language-plaintext highlighter-rouge">X-Forwarded-*</code> 还是 RFC 7239 的 <code class="language-plaintext highlighter-rouge">Forwarded</code>，两者在 4.2 里要二选一。</p>
+
+<p>第二，拿预发环境跑一次带头的 curl，检查生成的绝对链接和 <code class="language-plaintext highlighter-rouge">Location</code>，看前缀在不在。</p>
+
+<p>第三，搜一遍配置中心和配置类，旧属性删干净再写新的，别让两个 strategy 同时存在。</p>
+
+<p>同一批发布里还有几个静默变化值得排期核对：Tomcat 的相对重定向默认打开、Redis 主从模式下 <code class="language-plaintext highlighter-rouge">database</code> 属性开始生效。</p>
+
+<p><code class="language-plaintext highlighter-rouge">spring-boot-starter-amqp</code> 也换成了新的 starter。</p>
+
+<p>这几项我没有本地复现，只列出来当作检查项。</p>
+
+<p><img src="/imgs/202612/2026-12-12-spring-boot-4-2-forwarded-prefix-lost-infographic-1.jpg" alt="前缀要声明、属性别混用、容器有边界" /></p>
+
+<h2 id="回顾不报错的变化最难查">回顾：不报错的变化最难查</h2>
+
+<p>这次升级改的不是 API，是默认值。代码照编译，服务照启动，只有生成的链接少了一段。</p>
+
+<p><code class="language-plaintext highlighter-rouge">X-Forwarded-Prefix</code> 这件事上，4.1 默认替你接着，4.2 要你自己声明。要么加 <code class="language-plaintext highlighter-rouge">use-prefix: true</code>，要么接受链接从根路径生成，不能靠猜。</p>
+
+<p>升级验证该验什么？编译通过和单测通过说明不了代理头的行为，得把那条带 <code class="language-plaintext highlighter-rouge">X-Forwarded-*</code> 的请求真的打进去，看它吐出来的链接。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://spring.io/blog/2026/11/19/spring-boot-4-2-0-available-now">Spring Boot 4.2.0 available now</a></li>
+  <li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.2-Release-Notes">Spring Boot 4.2 Release Notes</a></li>
+  <li><a href="https://codegenomeproject.org/recipes/io.moderne.java.spring.boot4.PreserveForwardedPrefix_4_2">Preserve X-Forwarded-Prefix handling when upgrading to Spring Boot 4.2</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="工程实践" /><category term="SpringBoot4" /><category term="反向代理" /><category term="Forwarded头" /><category term="升级迁移" /><category term="Java" /><summary type="html"><![CDATA[摘要：升级 Spring Boot 4.2 后，反代传来的 X-Forwarded-Prefix 默认被忽略，生成的链接丢掉 /app 前缀。本地用 4.1.3 与 4.2.0 对照实测，给出恢复配置，以及两个启动失败的属性组合。]]></summary></entry><entry><title type="html">pgvector 1.0 让一条查询慢百倍</title><link href="https://tangyuewei.com/posts/pgvector-1-0-iterative-scan-regression/" rel="alternate" type="text/html" title="pgvector 1.0 让一条查询慢百倍" /><published>2026-12-11T09:38:00+08:00</published><updated>2026-12-11T09:38:00+08:00</updated><id>https://tangyuewei.com/posts/pgvector-1-0-iterative-scan-regression</id><content type="html" xml:base="https://tangyuewei.com/posts/pgvector-1-0-iterative-scan-regression/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：pgvector 1.0 把 HNSW 迭代扫描设成了默认。带距离过滤的查询凑不满 LIMIT 时，会一路扫到两万条：本地实测 1.1 毫秒变 145.7 毫秒，返回行数一条没多。升级前先跑一遍再改。</p>
+</blockquote>
+
+<p>「取最近的十条，距离还得小于某个阈值」这条 SQL，做 RAG 的人手里基本都有一条。pgvector 升到 1.0.0 以后，它可能在你没改一行代码的情况下慢一百多倍，返回的行数一条没多。</p>
+
+<p>结论先放这儿：1.0 把 HNSW 的迭代扫描设成了默认。距离过滤凑不满 LIMIT 的时候，索引会一路往下扫，扫到两万条的上限才停。</p>
+
+<p>下面是我在本地复现的过程，和两个能直接用的改法。</p>
+
+<h2 id="先看一个数量级的变化">先看一个数量级的变化</h2>
+
+<p>先说我怎么量的。Docker 起 pgvector/pgvector:pg17，扩展版本 1.0.0，Postgres 17.12。造 12 万行 256 维向量，分量在 [-1,1) 里均匀取，每行随机分到 10 个 team_id 之一。</p>
+
+<p>HNSW 索引用 vector_cosine_ops，m 和 ef_construction 都取默认的 16 和 64，索引占 156MB。查询向量单独放一张小表，不参与建索引。</p>
+
+<p>每组查询跑两次，缓存热了取第二次，用 EXPLAIN (ANALYZE, BUFFERS) 看耗时和共享缓冲页。慢的那条，形状就是下面这样：</p>
+
+<div class="language-sql highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre><span class="k">SELECT</span> <span class="n">id</span> <span class="k">FROM</span> <span class="n">items</span>
+<span class="k">WHERE</span> <span class="n">embedding</span> <span class="o">&lt;=&gt;</span> <span class="p">:</span><span class="n">q</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">.</span><span class="mi">77</span>
+<span class="k">ORDER</span> <span class="k">BY</span> <span class="n">embedding</span> <span class="o">&lt;=&gt;</span> <span class="p">:</span><span class="n">q</span>
+<span class="k">LIMIT</span> <span class="mi">10</span><span class="p">;</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>同一份数据，只改一个开关：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>hnsw.iterative_scan</th>
+      <th>耗时</th>
+      <th>共享缓冲页</th>
+      <th>返回行数</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>off（0.8 的默认）</td>
+      <td>1.1 ms</td>
+      <td>1443</td>
+      <td>6</td>
+    </tr>
+    <tr>
+      <td>strict_order（1.0 的默认）</td>
+      <td>145.7 ms</td>
+      <td>约 4.0 万</td>
+      <td>6</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>一百二十多倍，返回的还是 6 行。全表满足 distance &lt; 0.77 的本来就只有 6 条，扫得再远也扫不出第 7 条。</p>
+
+<p>那 145 毫秒花在哪了？</p>
+
+<p><img src="/imgs/202612/2026-12-11-pgvector-1-0-iterative-scan-regression-diagram-1.png" alt="一次凑不满 LIMIT 的查询：候选 40 条、过滤剩 6 条，索引继续扩圈直到两万条上限" /></p>
+
+<h2 id="迭代扫描为什么一路扫下去">迭代扫描为什么一路扫下去</h2>
+
+<p>HNSW 查询先从一个候选列表起步，默认 hnsw.ef_search = 40，取 40 个候选，顺着图往下走。</p>
+
+<p>过滤条件不进索引，是 Postgres 执行器拿到候选以后才逐条比对，距离过滤也一样。</p>
+
+<p>40 个候选里只有 6 个过筛，离 LIMIT 要的 10 条差 4 条。0.8 的做法是就这么返回 6 条，1.0 的做法是没凑够就接着扩。</p>
+
+<p>扩到哪儿停，两个参数管着。hnsw.max_scan_tuples 默认 20000，hnsw.scan_mem_multiplier 默认 1。</p>
+
+<p>后面这个的意思是「work_mem 的 1 倍」。我这次的执行计划里有 10934 个 dirty 页，说明扫到后面内存不够，落到了临时缓冲。</p>
+
+<p>它没法知道「这条查询根本没有第 7 条」，只知道还差 4 条。它为什么不停？因为扫到一半时，它看不出再扫下去是不是白费。于是一直找，找到两万条上限才收手。</p>
+
+<p>结果还是 6 行，代价是四万页 I/O。那直接关掉行不行？看数据。</p>
+
+<h2 id="同一份数据过滤强度决定代价">同一份数据，过滤强度决定代价</h2>
+
+<p>是不是所有带过滤的查询都变慢了？不是。分界线在于能不能凑满 LIMIT。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>过滤条件</th>
+      <th>off：耗时 / 行数</th>
+      <th>默认：耗时 / 行数</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>距离 &lt; 0.79（能凑满 10 条）</td>
+      <td>1.1 ms / 10</td>
+      <td>1.1 ms / 10</td>
+    </tr>
+    <tr>
+      <td>距离 &lt; 0.77（全表只有 6 条）</td>
+      <td>1.1 ms / 6</td>
+      <td>145.7 ms / 6</td>
+    </tr>
+    <tr>
+      <td>team_id = 7（命中 10%）</td>
+      <td>1.4 ms / 4</td>
+      <td>4.1 ms / 10</td>
+    </tr>
+    <tr>
+      <td>id % 100 = 0（命中 1%）</td>
+      <td>1.8 ms / 1</td>
+      <td>37.9 ms / 10</td>
+    </tr>
+    <tr>
+      <td>id % 1000 = 0（命中 0.1%）</td>
+      <td>1.4 ms / 0</td>
+      <td>59.6 ms / 10</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>这张表里有两种情形值得分开看。第一处是 0.79 那一行：过滤条件能凑满 10 条时，开关没有任何影响，两次都是 1.1 毫秒，页数也一样。</p>
+
+<p>原因不难想，过滤和排序用的是同一个距离，最近的十条天然满足阈值，迭代扫描扩不出去。</p>
+
+<p>第二处是后面三行。命中 10%、1%、0.1% 时，关掉迭代扫描，返回的是 4 条、1 条、0 条。业务侧看到的是「搜出来是空的」，SQL 不报错，日志里也没有痕迹。</p>
+
+<p>四万页那次是距离过滤，两万多页那次是属性过滤，形状不一样，机理是同一个：凑不满就一直扫。</p>
+
+<p>那 IVFFlat 呢？1.0 动的不止 HNSW 一个默认值。ivfflat.probes 从 1 改成了 sqrt(lists)，README 里写成 -1，含义是「列表数的平方根」。</p>
+
+<p>官方给的理由是，没显式设置的时候召回会更好。代价落在扫描一侧，lists = 120 时，probes = 1 扫 171 页、0.27 毫秒。</p>
+
+<p>用默认值（约 11 个 probes）扫 1598 页、2.27 毫秒。页数九倍。</p>
+
+<p>召回数字我不报。数据集是均匀噪声，HNSW 和 IVFFlat 在这种数据上召回本来就差，测出来的百分比没有参考价值。</p>
+
+<p>上面所有数字只用来说明扫描代价，不代表你的真实向量能拿到同样的比例。</p>
+
+<p><img src="/imgs/202612/2026-12-11-pgvector-1-0-iterative-scan-regression-infographic-1.jpg" alt="升级前的三件事：凑不满就扫到底、两个默认值都变了、先量再改" /></p>
+
+<h2 id="升级前要做的两件事">升级前要做的两件事</h2>
+
+<p>一，把带距离过滤的查询改成物化 CTE，让过滤落在外层。官方升级说明给的模板是这样：</p>
+
+<div class="language-sql highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+</pre></td><td class="rouge-code"><pre><span class="k">WITH</span> <span class="n">nearest_items</span> <span class="k">AS</span> <span class="n">MATERIALIZED</span> <span class="p">(</span>
+  <span class="k">SELECT</span> <span class="n">id</span><span class="p">,</span> <span class="n">embedding</span> <span class="o">&lt;=&gt;</span> <span class="p">:</span><span class="n">q</span> <span class="k">AS</span> <span class="n">distance</span>
+  <span class="k">FROM</span> <span class="n">items</span> <span class="k">ORDER</span> <span class="k">BY</span> <span class="n">distance</span> <span class="k">LIMIT</span> <span class="mi">10</span>
+<span class="p">)</span>
+<span class="k">SELECT</span> <span class="n">id</span> <span class="k">FROM</span> <span class="n">nearest_items</span>
+<span class="k">WHERE</span> <span class="n">distance</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">.</span><span class="mi">77</span>
+<span class="k">ORDER</span> <span class="k">BY</span> <span class="n">distance</span><span class="p">;</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>内层排序取前 10，外层再筛。迭代扫描没有继续扩的理由，因为 LIMIT 在内层就已经满足。</p>
+
+<p>同一份数据上，这条改写把 145.7 毫秒压回 2.3 毫秒，页数从四万降到 1418。</p>
+
+<p>二，这类查询占比很低、改不动的话，在库级别把默认值改回去：</p>
+
+<div class="language-sql highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre><span class="k">ALTER</span> <span class="k">DATABASE</span> <span class="n">your_db</span> <span class="k">SET</span> <span class="n">hnsw</span><span class="p">.</span><span class="n">iterative_scan</span> <span class="o">=</span> <span class="k">off</span><span class="p">;</span>
+<span class="k">ALTER</span> <span class="k">DATABASE</span> <span class="n">your_db</span> <span class="k">SET</span> <span class="n">ivfflat</span><span class="p">.</span><span class="n">probes</span> <span class="o">=</span> <span class="mi">1</span><span class="p">;</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>这两种改法选哪个？看占比。带距离过滤的查询散落在十几个接口里、一时改不完，先关默认值止血；只有两三处，改成 CTE 更干净，别让一个全库设置替所有查询做决定。</p>
+
+<p>改完怎么确认改对了？量，而且别只盯耗时。耗时在缓存冷热之间能差一倍：同一个查询我第一次跑 6.6 毫秒，第二次 1.1 毫秒，差别全在磁盘读。</p>
+
+<p>共享缓冲页稳定得多，看它更靠谱。</p>
+
+<p>还有一件容易漏的。1.0 不再支持 Postgres 13 和 14，CHANGELOG 的原句是 Dropped support for Postgres 13 and 14。</p>
+
+<p>这两个版本只能停在 0.8.7。升级前先确认主库版本，别装到一半发现扩展编不过。</p>
+
+<h2 id="回顾默认值替你做的那个决定">回顾：默认值替你做的那个决定</h2>
+
+<p>1.0 改的这两个默认值，做的是同一件事：替你保证结果，代价是扫描量。</p>
+
+<p>0.8 选的是快，代价是静默少给行。命中 1% 时你要 10 条、它给 1 条，这种问题比慢更难查。1.0 选的是给够，代价是凑不满的时候一路扫到两万条上限。</p>
+
+<p>所以升级前该做的不是装新版本，而是把自己的近邻查询抓出来跑一遍 EXPLAIN (ANALYZE, BUFFERS)，分清哪一类凑得满、哪一类凑不满。</p>
+
+<p>凑得满的不用动；凑不满的，改查询，或者在库级别关掉默认值。</p>
+
+<p>大版本改默认值这种事，pgvector 不是第一家，也不会是最后一家。</p>
+
+<p>升级前翻一遍 upgrade notes，把每条改动对着自己的查询过一遍，比升级完再回头排查便宜得多。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md">pgvector CHANGELOG 1.0.0</a></li>
+  <li><a href="https://github.com/pgvector/pgvector#10">pgvector README：Upgrade Notes / 1.0</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="数据库" /><category term="性能调优" /><category term="pgvector" /><category term="HNSW" /><category term="PostgreSQL" /><category term="向量检索" /><category term="性能调优" /><summary type="html"><![CDATA[摘要：pgvector 1.0 把 HNSW 迭代扫描设成了默认。带距离过滤的查询凑不满 LIMIT 时，会一路扫到两万条：本地实测 1.1 毫秒变 145.7 毫秒，返回行数一条没多。升级前先跑一遍再改。]]></summary></entry><entry><title type="html">微软把 Agent 说明书砍到 200 词</title><link href="https://tangyuewei.com/posts/freehand-harness-least-decisions/" rel="alternate" type="text/html" title="微软把 Agent 说明书砍到 200 词" /><published>2026-12-10T09:14:00+08:00</published><updated>2026-12-10T09:14:00+08:00</updated><id>https://tangyuewei.com/posts/freehand-harness-least-decisions</id><content type="html" xml:base="https://tangyuewei.com/posts/freehand-harness-least-decisions/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：同一道题，这套只剩一个 bash 和 200 词说明的框架，比 Codex、Claude Code、Gemini CLI 都便宜也更快。它砍掉的不是功能，是替模型提前做的那四个决定。</p>
+</blockquote>
+
+<p>我数了一下本机的规则文件。三个 AGENTS.md，最短 70 行 3061 字符，最长 94 行 3272 字符，其中一个塞了 14 条“禁止”。</p>
+
+<p>这还只是单项目的说明文件，不算系统提示。</p>
+
+<p>然后看到微软这份预印本：模型开场看到的东西约 0.35K token，运行说明 200 词上下，工具只有一个 bash。</p>
+
+<p>少掉八九成的规则，它凭什么不崩？</p>
+
+<h2 id="它砍掉的是四个决定">它砍掉的是四个决定</h2>
+
+<p>论文把主流 harness 的干预归成四类，都发生在模型看到任务之前。</p>
+
+<p><strong>怎么干</strong>：系统提示里写满规则、工作流和阶段提醒。</p>
+
+<p><strong>用什么</strong>：二十多个预设工具，每个对应一种动作。</p>
+
+<p><strong>跑多久</strong>：固定超时加固定轮询间隔。</p>
+
+<p><strong>记什么</strong>：上下文到某个阈值（常见 80% 到 90% 窗口）就自动压缩。</p>
+
+<p>论文的说法是，这些预设对弱模型是拐杖，对前沿模型是笼子。</p>
+
+<p>Freehand 的做法是四个全部交出去。运行说明只描述循环怎么转、有哪些接口，不写编码规范。</p>
+
+<p>工具就一个 <code class="language-plaintext highlighter-rouge">bash(command, timeout_s?)</code>，需要什么命令，模型自己拼。</p>
+
+<p>超时也一样。默认 120 秒，但模型可以在 1 到 86400 秒之间自己定，还能把任务放到后台挂着。</p>
+
+<p>记忆那一步更彻底。每轮结束，harness 把对话按厂商原生消息格式序列化到会话目录的 <code class="language-plaintext highlighter-rouge">transcript.json</code>，下一轮前检查这个文件有没有被改。</p>
+
+<p>模型用同一个 bash 去读、去删、去重写。格式错了，回退到 <code class="language-plaintext highlighter-rouge">.state/transcript.last_good.json</code>，并把错误反馈给它。</p>
+
+<p>模型真会自己管记忆吗？</p>
+
+<p>论文统计了它动手的频率。Terminal-Bench 4 上，28.6%（Opus）和 39.7%（Astra）的题目里 transcript 被改过。</p>
+
+<p>OSWorld 2.1 的 Astra 一档到 91.7%，平均每题改动 27.8 次。</p>
+
+<p><img src="/imgs/202612/2026-12-10-freehand-harness-least-decisions-diagram-1.png" alt="Freehand 与主流 harness 的四个决定点对照：谁来定策略、工具、超时和记忆" /></p>
+
+<p>每轮结束还会追加一行仪表，里面带着上下文大小、输入输出 token（含缓存命中那部分）、花费和已经过去的时间。省掉明细后长这样：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>[harness] turn 12 | ctx 48.7K | $4.82 | 23 min
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>模型每轮都看得见自己花了多少。</p>
+
+<h2 id="11-个设置加一组反例">11 个设置，加一组反例</h2>
+
+<p>5 个基准乘 3 个模型家族，一共 11 个设置，Freehand 的得分和成本全面领先。</p>
+
+<p>平均高 5.1 分。成本这本账，摘要写降 49%，GitHub README 写降 45%，两份都是官方材料，口径差在哪我没查到，下文按摘要的 49% 引。</p>
+
+<p>同机、同 API 端点的对照重跑里，其他 harness 比它多花 17% 到 62% 的时间。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>基准</th>
+      <th>模型</th>
+      <th>Freehand</th>
+      <th>第一方</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Terminal-Bench 4</td>
+      <td>Opus 5.5</td>
+      <td>61.9% / $3.38</td>
+      <td>54.9% / $4.91</td>
+    </tr>
+    <tr>
+      <td>Terminal-Bench 4</td>
+      <td>Gemini 4 Carbon</td>
+      <td>57.1% / $8.76</td>
+      <td>49.5% / $13.72</td>
+    </tr>
+    <tr>
+      <td>OSWorld 2.1</td>
+      <td>GPT-6-astra</td>
+      <td>76.2% / $4.51</td>
+      <td>68.3% / $15.33</td>
+    </tr>
+    <tr>
+      <td>Agents’ Last Exam</td>
+      <td>Opus 5.5</td>
+      <td>66.5% / $1.20</td>
+      <td>62.2% / $2.29</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>OSWorld 那一档值得单看。其他 harness 都接了官方桌面 GUI 工具，Freehand 一个领域专用 MCP 都没带，纯靠 bash 操作桌面，分数还高 7.9 分。</p>
+
+<p>那是不是“工具越少越好”？</p>
+
+<p>反例就在论文里。mini-swe-agent 同样只给一个 bash，却在 Terminal-Bench 4 上落后 3.5 个百分点，成本高 35%。</p>
+
+<p>差别在它把六步 SWE 清单和 30 秒超时写死了。控制权收回去，工具再少也没用。</p>
+
+<p>有个案例把这件事算得很清楚。<code class="language-plaintext highlighter-rouge">ctr-optimization</code> 这道题要跑一次长计算，30 秒超时就切断。</p>
+
+<p>mini-swe-agent 只能反复轮询：一轮 403 次调用，其中 334 次是空等，账单 70.77 美元。</p>
+
+<p>Freehand 给这次命令设了 24 分钟超时，42 次调用，2.28 美元。</p>
+
+<p>同样的活儿，三十倍的差价。</p>
+
+<h2 id="论文自己往回拉了一把">论文自己往回拉了一把</h2>
+
+<p>前沿模型上全胜，换成低一档的模型，顺序反过来。</p>
+
+<p>GPT-6 Sol 上，Codex 34.9% 对 Freehand 29.2%。</p>
+
+<p>Claude Sonnet 5.5 上，Claude Code 41.6% 对 34.9%。</p>
+
+<p>DeepSeek V4.1 Flash 上，官方 harness 28.9% 对 23.8%。</p>
+
+<p>三条都是第一方赢 5 到 7 分。模型判断力不够时，预设确实在替它兜底，这句是作者自己的解释。</p>
+
+<p>所以“少管”有个前提：模型得强到能自己拍板。你手上跑的是中档模型或自托管模型，照搬这套只会掉分。</p>
+
+<p>第二层代价是安全。README 用加粗写着：没有沙箱，没有审批提示，命令按你的系统权限执行。</p>
+
+<p>这是 alpha 版本，作者的建议是放进容器或虚拟机里跑。</p>
+
+<p>第三层是证据强度。这是 12 月 1 日提交的预印本，没有同行评审，没有第三方复现，所有数字来自同一支团队。</p>
+
+<p>Gemini 系列只在 Terminal-Bench 4 上跑了一个设置，每个设置的重复次数是 2 到 5 次。这个量级下，单个设置几分的差距，别当铁证。</p>
+
+<p>还有一笔账论文自己记了：没被改过的历史前缀能继续命中 prompt cache，模型一旦重写 transcript，这段缓存就得重建。</p>
+
+<p>它换回来的是后面每轮更小的上下文。这笔买卖划不划算，取决于你的任务有多长。</p>
+
+<h2 id="你能直接试的三件小事">你能直接试的三件小事</h2>
+
+<p>论文的消融实验里有一条比总分更有用：把记忆自管换成 90% 阈值自动压缩，准确率基本不变。</p>
+
+<p>成本涨了 19%（Agents’ Last Exam）和 7%（Terminal-Bench 4），输入 token 多了 56% 和 41%。</p>
+
+<p>也就是说，让模型自己修剪历史，主要是省钱，不是涨分。这条可以单独上线，风险最低。</p>
+
+<p>只省钱不涨分，值得上吗？</p>
+
+<p>看你的账单结构。输入 token 翻倍的主因是历史一路堆着，压缩一次就把后面每轮的输入都压下来。长任务越多，这条收益越大。</p>
+
+<p><img src="/imgs/202612/2026-12-10-freehand-harness-least-decisions-infographic-1.jpg" alt="把决定权交还给模型：说明砍到一页、只留一个 bash、记忆自己剪、账自己看" /></p>
+
+<p>剩下两条更激进，收益也大。</p>
+
+<p><strong>把超时改成参数</strong>，让模型按任务量给值，别让全局的 30 秒去掐一次编译。</p>
+
+<p><strong>把历史文件暴露成可写</strong>，模型压缩时自己决定删哪段，而不是等阈值触发。</p>
+
+<p>这三条不必一起上。挑一条，在自家任务集上跑对照，看通过率、成本、人工介入次数三列。</p>
+
+<h2 id="写在最后">写在最后</h2>
+
+<p>回到我数的那三个 AGENTS.md。14 条禁令里，有几条是“任务还没见到就定死”的？</p>
+
+<p>比如“必须写单元测试”“禁止直接改生产配置”。这些是团队规矩，撤不掉，也不该撤。</p>
+
+<p>但“先分析再动手”“必须先读规则文档再编码”这类流程规定，本质是替模型排了执行顺序。模型够强时，它自己会排，还排得比写死的顺序更贴任务。</p>
+
+<p>区别在于：规矩管的是底线，流程管的是路径。底线留着，路径可以试。</p>
+
+<p>手上这套配置，别整份重写。把“替模型做的决定”标出来，一条条问它撤了会不会掉分。</p>
+
+<p>撤一条，跑一轮，账算清楚再撤下一条。这套框架的 49%，是一轮轮删出来的，不是一次砍出来的。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://arxiv.org/abs/2612.02442">Freehand: The Bitter Lesson Comes to Agent Harnesses（arXiv:2612.02442）</a></li>
+  <li><a href="https://github.com/microsoft/FreeHand">microsoft/FreeHand README</a></li>
+  <li><a href="https://microsoft.github.io/FreeHand/">Freehand 项目页</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="Freehand" /><category term="Agent Harness" /><category term="上下文工程" /><category term="工具调用" /><category term="Agent工程" /><summary type="html"><![CDATA[摘要：同一道题，这套只剩一个 bash 和 200 词说明的框架，比 Codex、Claude Code、Gemini CLI 都便宜也更快。它砍掉的不是功能，是替模型提前做的那四个决定。]]></summary></entry><entry><title type="html">t3code：把 Agent 收进控制台</title><link href="https://tangyuewei.com/posts/t3code-agent-control-plane/" rel="alternate" type="text/html" title="t3code：把 Agent 收进控制台" /><published>2026-12-08T09:05:00+08:00</published><updated>2026-12-08T09:05:00+08:00</updated><id>https://tangyuewei.com/posts/t3code-agent-control-plane</id><content type="html" xml:base="https://tangyuewei.com/posts/t3code-agent-control-plane/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：t3code 把本机已登录的编程 Agent 收进一个控制台，桌面、网页和手机共享同一批线程。文章拆开四个场景：手机放行命令、并行 worktree、线程跨机迁移与 PR 盯梢，并交代权限边界。</p>
+</blockquote>
+
+<p>你手上大概不止一个编程 Agent。Claude Code 跑着一个重构，Codex 在另一个终端改测试，OpenCode 还开着。</p>
+
+<p>三个窗口，三套会话，谁卡在权限确认上，得等你想起来切过去看。</p>
+
+<p>t3code 想把这些窗口收成一条列表。它自己不跑模型。</p>
+
+<p>官方 FAQ 对是不是 harness 的回答是 No：harness 负责把 LLM 变成 Agent，t3code 驱动这些 Agent。</p>
+
+<p>你机器上装好并登录的 Claude Code、Codex、OpenCode、Grok Build，都能被它接管。</p>
+
+<p>那它到底靠什么把三个终端收成一条列表？</p>
+
+<h2 id="它管的不是模型是执行现场">它管的不是模型，是执行现场</h2>
+
+<p>t3code 的定义写在 README 第一屏：The open-source control plane for coding agents。控制平面这个词用得准确。</p>
+
+<p>官方架构文档把边界画得很死。执行留在拥有工作区的那台机器上，服务器进程掌握 provider 进程、终端、Git、checkpoint 和项目文件。</p>
+
+<p>桌面、网页、手机只是客户端，通过认证 RPC 发指令。</p>
+
+<p><img src="/imgs/202612/2026-12-08-t3code-agent-control-plane-diagram-1.png" alt="T3 Code 控制平面：执行留在主机，客户端通过认证 RPC 操作" /></p>
+
+<p>手机遥控，代码会不会先传到 T3 的服务器上？</p>
+
+<p>不会。FAQ 写明代码和 prompt 从你的机器直连所选厂商。</p>
+
+<p>T3 Connect 用 Cloudflare tunnel 建链，中继只负责协调连接，不代理 HTTP 或 WebSocket 会话。</p>
+
+<h2 id="四个用得上的场景">四个用得上的场景</h2>
+
+<p>下面这些场景按官方文档的操作入口和限制整理。本机没有登录的 Agent，所以没有把它写成亲测记录。</p>
+
+<p><strong>工位开线程，手机按确认。</strong></p>
+
+<p><img src="/imgs/202612/2026-12-08-t3code-agent-control-plane-shot-1.png" alt="T3 Code 官方产品图（来源：t3code 仓库 README）：桌面线程列表与手机端审批卡片" /></p>
+
+<p>README 首屏那张官方图里，桌面跑着线程，手机弹出审批卡：Allow once、Allow session、Decline。</p>
+
+<p>把重构留在工位机上跑，出门后靠这张卡放行命令，是它最直观的用法。</p>
+
+<p>要注意默认值：新线程权限是 Full access，不会弹审批。想让手机这一步真拦住你，先把默认模式改成 Supervised 或 Auto。</p>
+
+<p>配对码 10 分钟有效，30 天没用的设备要重新配对。</p>
+
+<p><strong>并行任务各自待在 worktree。</strong></p>
+
+<p>每条线程可以用独立 worktree，你同时开两条：一条修 flaky test，一条做依赖升级。</p>
+
+<p>审 diff 时它只看本轮改动。想看相对基线的全量，得切到 branch comparison。提交、推送、开 PR 都在线程的 Git actions 里。</p>
+
+<p>低于 Full access 时，内置 PR 工具推送若触发本地 Git hook，每次都会弹确认，没有始终允许这一项。</p>
+
+<p>worktree 吃磁盘，记得开自动清理。</p>
+
+<p><strong>没跑完的线程，搬到另一台机器。</strong></p>
+
+<p>线程没跑完就下班，能搬走接着跑吗？能。</p>
+
+<p>用 Continue on another machine，它连对话带未提交改动一起迁过去，那边在新 worktree 里接着跑。</p>
+
+<p>限制写在文档里：线程必须 idle，目标分支不能有你这边缺少的提交。</p>
+
+<p><code class="language-plaintext highlighter-rouge">.env</code> 这类被忽略的文件不跟着走，超过 50 MB 要先 push。</p>
+
+<p>Linked environments 还能让 agent 跨机委派任务，但它是 beta、单向、30 天不活跃就过期。</p>
+
+<p><strong>让 agent 盯着 PR。</strong></p>
+
+<p>你可以让 agent watch 一个 PR，服务器每 2 分钟轮询，检查失败、新评论、冲突或合并队列掉队时唤醒它。</p>
+
+<p>连续 10 次纯评论唤醒或 8 次读取失败会自动停止。子 agent 不能 watch，得父线程来。</p>
+
+<p>这个场景适合 PR 等 CI 的时间你人已经走了。</p>
+
+<h2 id="权限和远程先把边界划清">权限和远程，先把边界划清</h2>
+
+<p>t3code 有四种权限模式，按线程设置，新线程的默认值是 Full access：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>模式</th>
+      <th>行为</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Supervised</td>
+      <td>命令和文件改动都要你批准</td>
+    </tr>
+    <tr>
+      <td>Auto-accept edits</td>
+      <td>文件改动自动过，命令还可能再问</td>
+    </tr>
+    <tr>
+      <td>Auto</td>
+      <td>由 provider 的自动审查放行常规操作</td>
+    </tr>
+    <tr>
+      <td>Full access</td>
+      <td>命令和改动都不再弹确认</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Full access 是不是就等于彻底放手？不是。Claude 自己的设置仍可能要求批准或拦住危险删除。</p>
+
+<p>公司内网不让走外部中继怎么办？局域网和 Tailscale 都能用。只有托管网页端 app.t3.codes 需要 HTTPS 入口。</p>
+
+<p>默认设置下，任何登录同一 T3 Connect 账号的设备都能接入。建议打开新设备审批，让新设备出示短码，再从已登录的设备上确认。</p>
+
+<p>遥测只发 provider、模型、token 数量，不带 prompt 和文件内容。</p>
+
+<p>这一项可以用 <code class="language-plaintext highlighter-rouge">T3CODE_TELEMETRY_ENABLED=false</code> 关掉。</p>
+
+<h2 id="装上之前算几笔账">装上之前算几笔账</h2>
+
+<p>本机是 Intel Mac，CLI 没有 darwin-x64 构建，官方给的替代是桌面 app，这里不展开。</p>
+
+<p>t3code 不收钱，你付的是自己原有的模型订阅。</p>
+
+<p>FAQ 提到 v0.1.7 起 Claude 的 5 小时限额消耗已与直接用 Claude Code 一致，早期的 Agent SDK 偏差修掉了。</p>
+
+<p>本地模型不支持，官方 FAQ 的回答是 No。MIT 许可只覆盖源码，不覆盖 T3 Code 的名字、商标和图标。</p>
+
+<p>你要 fork 对外发，得换成自己的品牌并标明非官方。</p>
+
+<p>那它适合谁？同时用多个编程 Agent、又常离开工位的人，收益最直接。</p>
+
+<p>只用单一编辑器写小脚本，或者公司明令禁止任何外部中继，留在本地终端更省事。</p>
+
+<h2 id="写在最后">写在最后</h2>
+
+<p>t3code 把本机已有的执行能力收进一个控制台，再把桌面、网页、手机接上去。它不生产智能。</p>
+
+<p>真正值钱的是那些线程级操作：手机放行一条命令、两条线程各自待在 worktree、把没跑完的线程搬到另一台机器、让 agent 盯着 PR。</p>
+
+<p>门槛落在权限和远程边界上：配对码、设备审批、worktree 清理，这些不配好，便利就会变成风险。</p>
+
+<p>要动手的话，先读官方的远程访问和权限模式文档，把设备审批与默认权限设好，再开第一条线程。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://github.com/pingdotgg/t3code">t3code README</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="t3code" /><category term="Coding Agent" /><category term="Claude Code" /><category term="远程协作" /><category term="权限管理" /><summary type="html"><![CDATA[摘要：t3code 把本机已登录的编程 Agent 收进一个控制台，桌面、网页和手机共享同一批线程。文章拆开四个场景：手机放行命令、并行 worktree、线程跨机迁移与 PR 盯梢，并交代权限边界。]]></summary></entry><entry><title type="html">CLAUDE.md 和 AGENTS.md，别维护两份</title><link href="https://tangyuewei.com/posts/claude-md-agents-md-one-source/" rel="alternate" type="text/html" title="CLAUDE.md 和 AGENTS.md，别维护两份" /><published>2026-12-07T08:16:00+08:00</published><updated>2026-12-07T08:16:00+08:00</updated><id>https://tangyuewei.com/posts/claude-md-agents-md-one-source</id><content type="html" xml:base="https://tangyuewei.com/posts/claude-md-agents-md-one-source/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：见过太多团队把同一套规则抄进 CLAUDE.md 和 AGENTS.md，改一处没改另一处。其实一份文件就能喂饱所有智能体，关键是搞清 Claude Code 的读取顺序，再选对那一行连接方式。</p>
+</blockquote>
+
+<p>如果你在用 Claude Code 和其他AI编程工具，你项目根目录现在大概率躺着两份文件。</p>
+
+<p>一份 <code class="language-plaintext highlighter-rouge">CLAUDE.md</code>，一份 <code class="language-plaintext highlighter-rouge">AGENTS.md</code>。内容八成一样，改个编译命令，改了这份忘了那份，两周后两份清单开始互相冲突。</p>
+
+<p>更麻烦的是，你不确定 AI 到底读了哪一份。</p>
+
+<h2 id="事情没那么简单">事情没那么简单</h2>
+
+<p>先说一个很多人还停留在旧印象里的事实：Claude Code 从 v2.1.277 开始，已经能直接读 AGENTS.md 了。</p>
+
+<p>但有个前提。官方文档写得很直白：工作目录或其上方只要有 <code class="language-plaintext highlighter-rouge">CLAUDE.md</code>，Claude 就只认它，AGENTS.md 被静默跳过。<code class="language-plaintext highlighter-rouge">CLAUDE.local.md</code> 也算数。</p>
+
+<p>所以你手里那份 <code class="language-plaintext highlighter-rouge">AGENTS.md</code>，很可能从头到尾就没被 Claude 读过。你以为的两份清单，对它只有一份。</p>
+
+<p>那把它删了只留 AGENTS.md 行不行？可以，但有个坑。</p>
+
+<p><code class="language-plaintext highlighter-rouge">~/.claude/CLAUDE.md</code>、组织下发的托管 CLAUDE.md、<code class="language-plaintext highlighter-rouge">~/.claude/rules/</code> 这些不算进上面那道判断，它们会和 AGENTS.md 一起加载。团队里只要有人在本地放了个人偏好文件，共享的 AGENTS.md 就会失效，连个提示都没有。</p>
+
+<p>这事最容易让人踩坑的地方在于：它不报错。文件在那儿，AI 也正常工作，只是规则没生效。</p>
+
+<p>整个判断过程画出来是这样：</p>
+
+<p><img src="/imgs/202612/2026-12-07-claude-md-agents-md-one-source-diagram-1.png" alt="Claude Code 的规则文件加载顺序" /></p>
+
+<h2 id="一份文件怎么喂饱所有人">一份文件怎么喂饱所有人</h2>
+
+<p>先看这两份文件到底是谁的地盘。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th> </th>
+      <th>CLAUDE.md</th>
+      <th>AGENTS.md</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>归属</td>
+      <td>Anthropic，Claude Code 专用</td>
+      <td>Agentic AI Foundation，开放标准</td>
+    </tr>
+    <tr>
+      <td>读取方</td>
+      <td>Claude Code</td>
+      <td>Codex、Cursor、Copilot、Gemini CLI 等，Claude Code v2.1.277 起也支持</td>
+    </tr>
+    <tr>
+      <td>个人文件</td>
+      <td>CLAUDE.local.md</td>
+      <td>AGENTS.override.md（Codex）</td>
+    </tr>
+    <tr>
+      <td>体积建议</td>
+      <td>200 行以内</td>
+      <td>Codex 默认读到 32 KiB 为止</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>AGENTS.md 是 OpenAI 当初在 Codex 里搞出来的，2025 年 12 月捐给了 Linux 基金会下面的 Agentic AI Foundation，现在六万多个开源项目在用。它本质就是给智能体看的 README：怎么装依赖、怎么跑测试、哪些目录别碰。</p>
+
+<p>Claude Code 的 CLAUDE.md 干的是同一件事，只是自家格式。</p>
+
+<p>于是问题变成：怎么让一套规则被两边都读到，还不用维护两份。</p>
+
+<h2 id="软链接能用但有两个坑">软链接能用，但有两个坑</h2>
+
+<p>让 <code class="language-plaintext highlighter-rouge">CLAUDE.md</code> 直接软链接到 <code class="language-plaintext highlighter-rouge">AGENTS.md</code>：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre><span class="nb">ln</span> <span class="nt">-s</span> AGENTS.md CLAUDE.md
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>一条命令，从此只有一个真相源。这个方案官方文档承认可用，但紧接着列了两个坑。</p>
+
+<p>第一个坑：Claude 的 Edit 和 Write 工具拒绝写穿软链接。你让它”把约定写进 CLAUDE.md”，它会把你引回 AGENTS.md。想靠 AI 自己维护规则文件，这条路走不通。</p>
+
+<p>第二个坑在 Windows。Git 提交软链接之后，同事在 Windows 上检出，默认会得到一个只有路径文本的单行文件，除非开了 <code class="language-plaintext highlighter-rouge">core.symlinks</code>。那个 <code class="language-plaintext highlighter-rouge">CLAUDE.md</code> 看起来在，其实内容是 <code class="language-plaintext highlighter-rouge">AGENTS.md</code> 五个字符。</p>
+
+<p>团队里有 Windows 机器，就别用软链接。</p>
+
+<p>那用什么？官方给的办法更朴素，在 CLAUDE.md 里写一行导入：</p>
+
+<div class="language-markdown highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre>@AGENTS.md
+
+<span class="gu">## Claude 专属</span>
+改 src/billing/ 下的代码前先用计划模式。
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p><code class="language-plaintext highlighter-rouge">@路径</code> 会把目标文件展开进来。Claude 先读 AGENTS.md，再读下面那几行专属规则。Codex、Cursor 那些工具只认 AGENTS.md，看到的还是完整内容。两边各取所需，文件只有一份。</p>
+
+<p>有个细节要说清楚：导入不省上下文。官方文档明确写了，被导入的文件和 CLAUDE.md 一起加载，该占的 token 一点没少。它解决的是”维护两份会不一致”，不是”省 context”。</p>
+
+<p>如果你懒得改文件，还有个开关。在 <code class="language-plaintext highlighter-rouge">/config</code> 里把 Project instructions 设成 <code class="language-plaintext highlighter-rouge">claude-md-and-agents-md</code>，Claude 会同时读两份，顺序是 CLAUDE.md 在前。设成 <code class="language-plaintext highlighter-rouge">claude-md</code> 就只认 CLAUDE.md。</p>
+
+<p>至于怎么确认到底加载了什么，交互式会话里敲 <code class="language-plaintext highlighter-rouge">/memory</code>，或者直接看启动日志。Claude 会打印一行 <code class="language-plaintext highlighter-rouge">no CLAUDE.md found; AGENTS.md loaded: /path/to/repo/AGENTS.md</code>。</p>
+
+<h2 id="几个容易漏掉的边角">几个容易漏掉的边角</h2>
+
+<p>版本是个隐藏变量。Bedrock、Vertex AI、Foundry 这些网关，或者关掉遥测的会话，v2.1.281 之前只读 CLAUDE.md。团队里版本不齐的时候，那行 <code class="language-plaintext highlighter-rouge">@AGENTS.md</code> 反而是最稳的兜底：老版本不认识 AGENTS.md，但一定认识 CLAUDE.md。</p>
+
+<p>还有一类坑跟文件数量有关。Codex 从 Git 根目录往下走，每层最多取一个 AGENTS.md，加起来到 32 KiB 就停下来不再加了。离工作目录最近的那个文件排在末尾，也最容易被截断。</p>
+
+<p>Claude 这边不一样，它把上级目录的文件全拼起来，子目录的 AGENTS.md 要等工作到那儿才加载。但 Anthropic 的建议是 CLAUDE.md 控制在 200 行以内，多了既费 token 又降低遵循率。</p>
+
+<p>真想检查规则有没有打架，<code class="language-plaintext highlighter-rouge">/doctor prompt-audit</code> 会扫 CLAUDE.md、CLAUDE.local.md 和 AGENTS.md，把过期指令、指向不存在文件的引用、互相冲突的条款挑出来，只给建议不自动改。</p>
+
+<h2 id="说回那两份文件">说回那两份文件</h2>
+
+<p>把规则写进 AGENTS.md，CLAUDE.md 里只留一行 <code class="language-plaintext highlighter-rouge">@AGENTS.md</code> 加几条 Claude 专属约定。</p>
+
+<p>如果你现在就有两份正在打架的清单，可以试试：把其中一份的内容合并到另一份，删掉多出来的那个，然后用 <code class="language-plaintext highlighter-rouge">/memory</code> 看一眼实际加载了什么。</p>
+
+<p>规则文件不是写得越多越管用。它只有一份，才值得信。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li>Claude Code 官方文档：How Claude Code remembers your project</li>
+  <li>agents.md 官网：<code class="language-plaintext highlighter-rouge">agents.md</code></li>
+  <li>Toolstile：CLAUDE.md and AGENTS.md — where each is read and how to keep one copy（2026-11-13）</li>
+  <li>usepoly：CLAUDE.md vs AGENTS.md: which instructions file to use（2026-10-07）</li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="AI编程" /><category term="Claude Code" /><category term="AGENTS.md" /><category term="上下文工程" /><category term="团队协作" /><summary type="html"><![CDATA[摘要：见过太多团队把同一套规则抄进 CLAUDE.md 和 AGENTS.md，改一处没改另一处。其实一份文件就能喂饱所有智能体，关键是搞清 Claude Code 的读取顺序，再选对那一行连接方式。]]></summary></entry><entry><title type="html">AI 让代码写得更快了，那瓶颈去了哪里</title><link href="https://tangyuewei.com/posts/coding-faster-new-bottleneck/" rel="alternate" type="text/html" title="AI 让代码写得更快了，那瓶颈去了哪里" /><published>2026-12-04T08:55:00+08:00</published><updated>2026-12-04T08:55:00+08:00</updated><id>https://tangyuewei.com/posts/coding-faster-new-bottleneck</id><content type="html" xml:base="https://tangyuewei.com/posts/coding-faster-new-bottleneck/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：先说结论：编码提速不会自动变成交付提速，省下的时间会挪到需求和验证那一头。DORA 与 Anthropic 的一手材料把这条链讲透了，瓶颈怎么移、验证税怎么收、力气该往哪挪，一次说清。</p>
+</blockquote>
+
+<p>你把一段接口改动丢给 AI，十分钟，代码和测试都出来了。</p>
+
+<p>然后你等评审。等了两天，评审的人逐行看完，留了三条意见：这个字段的边界没定义、异常分支要和工单系统对齐、你确定要改这张表吗。</p>
+
+<p>你回头翻需求，发现这三条文档里都没写。于是又聊了一轮，又改了一版。十分钟写代码，两天确认它该不该这么写。</p>
+
+<p>这种事多了，你会怀疑：代码明明写得更快了，项目怎么没快？</p>
+
+<h2 id="快的是一环卡的是整条链">快的是一环，卡的是整条链</h2>
+
+<p>先回到一个常识。一次交付要走完一串环节：需求、计划、设计、编码、测试、评审、确认。编码只是其中一环。</p>
+
+<p>AI 做的，是把这一环压短了。原来写两天的代码，现在十分钟。可链条的总长度，不取决于最快那一环，取决于最慢那一环。</p>
+
+<p>这个道理有个老名字，叫约束理论。流水线提速，只提速一个工位，产量不会跟着涨。堵点会挪到下一个工位。</p>
+
+<p>你可能要问：那再换个更强的模型，是不是就快了？</p>
+
+<p>Anthropic 在 8 月 21 日发了一份《The AI-native SDLC playbook》，开篇就否掉了这个直觉。原文一句写得很直：代码不再是瓶颈。</p>
+
+<p>他们观察到的，是三件事同时发生。</p>
+
+<p>瓶颈挪到了编码的左右两边。计划、评审测试、部署，这些还是人的速度。逐行人工审查跟不上 agent 吐出来的 diff。例外还是要走周会月会，治理成本反而上去了。</p>
+
+<p><img src="/imgs/202612/2026-12-04-coding-faster-new-bottleneck-diagram-1.png" alt="编码从瓶颈变成快车道，堵点移到了它左右两端的环节" /></p>
+
+<p>换个说法：你给马车换了火箭发动机，路还是那条土路，收费站还是原来的收费站。发动机再猛，车队也排在那儿。</p>
+
+<p>所以问题不在写代码这一环。问题是剩下的环节没跟着改。</p>
+
+<h2 id="省下的时间去哪了">省下的时间，去哪了</h2>
+
+<p>DORA 团队在 3 月 10 日发过一篇分析，把这件事说得更具体。他们翻了 1110 名 Google 工程师在 2025 年第三季度填的开放回答，逐条归类。</p>
+
+<p>结论里有句话，几乎就是开头那个场景的注脚：创造环节省下来的时间，经常重新分配到审计和验证上。</p>
+
+<p>他们给这笔账起了个名字，叫验证税。</p>
+
+<p>一位工程师的原话是：感觉效率是高了一点，但写代码的时间少了，盯着 AI、核对它到底在干什么的时间多了。</p>
+
+<p>另一位说得更直接：审别人写的代码，本来就比自己写难，AI 又把这个产量抬上去了。</p>
+
+<p>还有一组数字能对上。这份调查里，30% 的开发者对 AI 生成的代码几乎不信任或完全不信任。</p>
+
+<p>那份更早的 DORA 报告（2024 年版）也量到过类似形状：AI 采用率每涨 25%，交付吞吐量反而降 1.5%，交付稳定性降 7.2%。</p>
+
+<p>原因是批次变大了，一次生成得多，审得慢，出事也更容易。</p>
+
+<p><img src="/imgs/202612/2026-12-04-coding-faster-new-bottleneck-infographic-2.jpg" alt="创造省下的时间，被验证和返工重新吃掉" /></p>
+
+<p>验证为什么会变贵？因为验证和创造是两种活。写的时候你在搭结构，验证的时候你要反过来找它哪里会塌。AI 包了前一种，后一种还在你身上。</p>
+
+<p>这里有个容易踩的坑：省下来的时间是会在账面上消失的。你以为砍掉了两天编码，实际上它变成了两天的核对、追问和返工。交付日期没动，只是你忙的内容换了。</p>
+
+<h2 id="把力气挪到两端">把力气挪到两端</h2>
+
+<p>那怎么办？答案藏在刚才那句话里。瓶颈挪到了两端，力气就挪到两端。</p>
+
+<p>左端是需求。Anthropic 那份手册给的做法，是把意图写成一个能被机器读的文件：<code class="language-plaintext highlighter-rouge">intent.md</code>，说清问题、想要的结果、影响谁、边界在哪。产品负责人签字，它才往下走。</p>
+
+<p>下一步是 <code class="language-plaintext highlighter-rouge">spec.md</code>，再下一步是 <code class="language-plaintext highlighter-rouge">plan.md</code>，先说清改哪些文件、用什么测试证明完成。人批了，AI 才动手。</p>
+
+<p>右端是验证。手册的做法是让 agent 在人看到之前先自己跑一遍测试、构建、截图比对；配置一改，就重跑一组评测。人只看被标出来的地方。</p>
+
+<p>你可能会说：这不又要写一堆文档吗？</p>
+
+<p>不是多写文档，是让文档变成产物。原来需求写在会议纪要里，人读完就散了；现在它进版本库，下一环节直接读它，还能当审计链。</p>
+
+<p>谁要了什么、机器做了什么、谁点的头，都能倒查。</p>
+
+<p>落到你自己的活里，最值得先做的一件事，是把「做完」这个词换成可验证的标准。下面这张表，是我按常见后端场景整理的对照：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>环节</th>
+      <th>含糊的说法</th>
+      <th>可验证的说法</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>需求</td>
+      <td>加个审批分支</td>
+      <td>写明谁能审、驳回怎么走</td>
+    </tr>
+    <tr>
+      <td>完成</td>
+      <td>接口写好了</td>
+      <td>单测覆盖三种审批结果</td>
+    </tr>
+    <tr>
+      <td>验证</td>
+      <td>看起来没问题</td>
+      <td>回放一段真实工单流水</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="一个审批分支返工三遍">一个审批分支，返工三遍</h2>
+
+<p>举个你熟悉的场景。工单系统要加一条审批分支：金额超过阈值，多一级主管签字。</p>
+
+<p>第一版，AI 十分钟写完。评审问：阈值按含税还是不含税？驳回之后单据回到哪个状态？主管三天没处理，超时怎么办？</p>
+
+<p>这三个问题，需求文档里一个都没有。你只能拉产品、拉业务、拉运维各问一遍，回来再改。第二版、第三版，还是这个流程。</p>
+
+<p>工单系统这种带状态机的改动，尤其容易踩。分支一多，原来那条链路上的隐含约定全冒出来了。</p>
+
+<p>返工的那一周，和 AI 没多大关系。是完成标准从来没被写下来过。</p>
+
+<p>反过来做一遍：先把这三种情况写进验收条件，再让 AI 写。生成时间还是十分钟，但评审只过了一遍。省下的不是编码时间，是那两轮沟通。</p>
+
+<p>这也是为什么同样的工具，有人越用越快，有人越用越乱。工具压的是编码成本，需求不清的代价、验证不足的代价，它一样都替你担不了。它只会让这些代价更快地暴露出来。</p>
+
+<h2 id="写在最后">写在最后</h2>
+
+<p>回到开头那一幕：十分钟写完，两天才敢合。</p>
+
+<p>代码写得快，不等于项目交付得快。这句话现在有了具体的落点。编码这一环被压短之后，瓶颈去了两端：需求有没有定义清楚，结果有没有验证可信。</p>
+
+<p>DORA 和 Anthropic 的材料都指向同一个方向，省下的时间不会凭空消失，它会换个地方花掉。</p>
+
+<p>真正值钱的东西也换了位置。写代码的动作变便宜了，定义意图、设定完成标准、在关键节点上签字，这些变贵了。</p>
+
+<p>下次让 AI 动笔之前，先花五分钟写一句话：这段改动，怎么算做完。这五分钟，比多换一个模型管用。</p>
+
+<hr />
+
+<p>参考资料：</p>
+
+<ol>
+  <li>Anthropic, The AI-native SDLC playbook</li>
+  <li>DORA, Balancing AI tensions: Moving from AI adoption to effective SDLC use</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="AI编程" /><category term="软件交付" /><category term="需求定义" /><category term="结果验证" /><category term="工程效率" /><summary type="html"><![CDATA[摘要：先说结论：编码提速不会自动变成交付提速，省下的时间会挪到需求和验证那一头。DORA 与 Anthropic 的一手材料把这条链讲透了，瓶颈怎么移、验证税怎么收、力气该往哪挪，一次说清。]]></summary></entry><entry><title type="html">团队共用一套 Agent 记忆之后</title><link href="https://tangyuewei.com/posts/team-shared-agent-memory/" rel="alternate" type="text/html" title="团队共用一套 Agent 记忆之后" /><published>2026-12-03T13:08:00+08:00</published><updated>2026-12-03T13:08:00+08:00</updated><id>https://tangyuewei.com/posts/team-shared-agent-memory</id><content type="html" xml:base="https://tangyuewei.com/posts/team-shared-agent-memory/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：值班的人查到一半下班，接班的人从同一个 Agent 接着查，不用重讲。共享 Crew 让团队共用记忆、技能和排程；麻烦在后面：写错的纠正怎么回滚、谁能改、哪些不该进去。文里给出一套文件与权限分法。</p>
+</blockquote>
+
+<p>值班的人查到一半下班，接班的人打开同一个 Agent 接着查，不用把下午的排查再讲一遍。</p>
+
+<p>AWS 在 re:Invent 2026 上发布的 <a href="https://www.aboutamazon.com/news/aws/aws-re-invent-2026-ai-news-updates">Shared Kiro Crew</a>，演示的就是这个场景。</p>
+
+<p>团队共用一个工作区，记忆、技能、排程都在里面；一个人在会话里的纠正，会变成所有人能用的技能。</p>
+
+<p>真要给团队用时，最该先定的是一条分界：团队规则写成能 review 的文件，排查经验留在可检索的记忆里，个人会话另放一处。这条线画得越早，后面的麻烦越小。</p>
+
+<h2 id="共享之后麻烦换了位置">共享之后，麻烦换了位置</h2>
+
+<p>过去你用的是个人 Crew。它有记忆、有会话，也按你的习惯干活。问题是这些上下文归你一个人：你下班，它跟着下班。</p>
+
+<p>共享 Crew 把这件事翻了过来。AWS 官方的说法是，一个人做的纠正会变成全团队的技能。</p>
+
+<p>Kiro 官方博客补了实现细节：技能是一个个文件，团队里谁都能打开看、改、或者停用。记忆学到东西立刻生效，技能则可以选择让 Crew 自己更新，还是先给人审。</p>
+
+<p>写错的纠正，会不会也立刻传给所有人？</p>
+
+<p>会，只要它进了记忆。记忆存在 Crew 自己磁盘上的 SQLite 里，带向量，每次开会话时加载相关上下文。官方说可以查、可以备份、可以导出。</p>
+
+<p>可它没有 git diff，也没有 PR。你很难一眼看出昨天谁往里塞了什么。</p>
+
+<p>这就是共享之后真正换掉的东西。以前团队靠共享规则文件和 Skills 积累经验，靠人主动维护。现在经验会自己长出来，省掉重复解释，多出一份需要有人负责的资产。</p>
+
+<p><img src="/imgs/202612/2026-12-03-team-shared-agent-memory-diagram-1.png" alt="个人 Crew 与共享 Crew 的记忆流向" /></p>
+
+<h2 id="能改的文件和只能查的记忆">能改的文件，和只能查的记忆</h2>
+
+<p>Kiro 文档里有个容易被跳过的建议：把工作区技能提交进仓库，团队才能用同一套流程。技能文件有 frontmatter，<code class="language-plaintext highlighter-rouge">description</code> 决定什么时候被加载。</p>
+
+<p>细节放 <code class="language-plaintext highlighter-rouge">references/</code>，别把长文档全塞进主文件。</p>
+
+<p>还有一个叫 steering 的东西。工作区 steering 放在 <code class="language-plaintext highlighter-rouge">.kiro/steering/</code>，全局的放在 <code class="language-plaintext highlighter-rouge">~/.kiro/steering/</code>。</p>
+
+<p>两边冲突时，工作区的优先。它装的是项目约定，不是某次排查的结论。</p>
+
+<p>那哪些东西该进文件，哪些该留在记忆里？</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>放哪</th>
+      <th>装什么</th>
+      <th>谁改</th>
+      <th>怎么回退</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>技能文件</td>
+      <td>可复用的流程、清单</td>
+      <td>提交 PR</td>
+      <td>revert 提交</td>
+    </tr>
+    <tr>
+      <td>steering</td>
+      <td>项目约定、技术栈</td>
+      <td>改仓库文件</td>
+      <td>改回去</td>
+    </tr>
+    <tr>
+      <td>记忆库</td>
+      <td>排查过程、现场上下文</td>
+      <td>Crew 自动写入</td>
+      <td>导出后人工清理</td>
+    </tr>
+    <tr>
+      <td>个人 Crew</td>
+      <td>私人会话与偏好</td>
+      <td>你自己</td>
+      <td>不流入共享</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>自定义 agent 为什么读不到 steering？因为文档写明，自定义 agent 不会自动加载它们，得在资源配置里显式指出来：</p>
+
+<div class="language-json highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="p">{</span><span class="w">
+  </span><span class="nl">"resources"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="w">
+    </span><span class="s2">"file://.kiro/steering/**/*.md"</span><span class="w">
+  </span><span class="p">]</span><span class="w">
+</span><span class="p">}</span><span class="w">
+</span></pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>这行配置值得单独记住。你以为团队约定已经生效，agent 却压根没读到，排查半天会怀疑是模型不听话。</p>
+
+<p>Thoughtworks 在 11 月的技术雷达里给了一条更通用的做法：<a href="https://www.thoughtworks.com/insights/blog/technology-strategy/macro-trends-tech-industry-november-2026">每个领域一份完成定义、一套把它写出来的评测集</a>，评审尽量前移到规格，而不是只盯 diff。</p>
+
+<p>这句话放在共享记忆上同样成立：先说清什么算做完，再让 Crew 往里学。</p>
+
+<h2 id="谁有权改这套记忆">谁有权改这套记忆</h2>
+
+<p>Kiro 的技能文件谁都能改，这是官方设计。Crew 自己新建或更新技能，则可以设成需要审批。两个开关摆在那儿，选哪个是你们团队的事。</p>
+
+<p>审批会拖慢反馈。一个值班时发现的坑，等两天才进技能，下一班照样踩。不审批，一条错规则又能在几小时内扩散到所有会话。这个取舍没有标准答案，得看你们的变更有多危险。</p>
+
+<p>一个人纠正，全员生效，出了错算谁的？</p>
+
+<p>Kiro 文档没有给权限矩阵，这部分得自己补。比较稳的做法是给每份共享上下文标一个 owner，技能变更走仓库评审。</p>
+
+<p>代码审查类的 Crew 只出评论和改请求，官方举例里，它不能批准、也不能合并 PR。把不可逆的动作留给人，是这里最省事的一条线。</p>
+
+<p>Thoughtworks 把这件事说得更直接：上下文要当成有主人的共享资产来管，别当成每个团队自己的手艺。</p>
+
+<p>工具层也在往这个方向走，Agent 包管理器开始提供发布、固定版本和组合能力。共享的东西一旦能发布，就得考虑版本。</p>
+
+<p><img src="/imgs/202612/2026-12-03-team-shared-agent-memory-infographic-1.jpg" alt="共享记忆进团队时要守的几处边界" /></p>
+
+<h2 id="从一项反复解释的工作开始">从一项反复解释的工作开始</h2>
+
+<p>AWS 给的建议很具体：从一项需要反复解释的工作入手，比如代码审查规则、发布步骤，或者一项总被漏掉的测试。不要一上来把整条交付流程交给它。</p>
+
+<p>从哪件工作开始最稳？选高频、低风险、结果能自动验证的。官方举的依赖更新 Crew 就是这种：按排程跑，更新依赖，跑测试，把准备好的 PR 拿回来给人审。</p>
+
+<p>值班 Crew 则是另一类：每一班从上一班的发现接着往下查。</p>
+
+<p>怎么判断一条记忆已经过期？记忆库里的东西不会自己消失，技能文件却能停用。把技能当成代码来管，定期看一遍，没人用的就 retire。</p>
+
+<p>评测集在这里派得上用场。它不测 Crew 说得多顺，只测那件事有没有按团队的定义做完。</p>
+
+<p>代价也要摆明。团队得先花时间把口头约定写成文件，得有人审技能变更，得接受初期反馈变慢。</p>
+
+<p>AWS 自己提到，改工作方式的团队在适应期会先慢下来；这部分成本不会因为工具是免费的就消失。</p>
+
+<h2 id="回到接班那个场景">回到接班那个场景</h2>
+
+<p>共享记忆解决的是重复解释，它带来的问题是所有权。隐性判断一旦变成全团队默认行为，就得有人签字、有人回退。</p>
+
+<p>规则进文件，经验进记忆，私事留在个人 Crew。每份上下文有 owner，每次纠正有能回退的地方。</p>
+
+<p>下次接班的人打开会话时，他看到的应该是一条能追溯的决定，不是一段没人认领的聊天记录。</p>
+
+<p>如果你在用 Crew ，可以挑一项反复解释的工作，让 Crew 跑一轮，把得到的纠正写进 <code class="language-plaintext highlighter-rouge">.kiro/skills/</code> 并提交；一个月后回看哪些技能该删。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>Shared Kiro Crew: one AI agent workspace for your whole team</li>
+  <li>AWS re:Invent 2026: AI innovations, AWS news and launches</li>
+  <li>Kiro 官方文档 · Agent Skills 与 Steering</li>
+  <li>Macro trends in the tech industry · November 2026</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="Agent" /><category term="团队记忆" /><category term="Kiro" /><category term="上下文工程" /><category term="工程实践" /><summary type="html"><![CDATA[摘要：值班的人查到一半下班，接班的人从同一个 Agent 接着查，不用重讲。共享 Crew 让团队共用记忆、技能和排程；麻烦在后面：写错的纠正怎么回滚、谁能改、哪些不该进去。文里给出一套文件与权限分法。]]></summary></entry><entry><title type="html">Cursor 要改叫 Grok Build 了</title><link href="https://tangyuewei.com/posts/cursor-renamed-grok-build/" rel="alternate" type="text/html" title="Cursor 要改叫 Grok Build 了" /><published>2026-12-01T17:26:00+08:00</published><updated>2026-12-01T17:26:00+08:00</updated><id>https://tangyuewei.com/posts/cursor-renamed-grok-build</id><content type="html" xml:base="https://tangyuewei.com/posts/cursor-renamed-grok-build/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：12 月 7 日起 Slack、GitHub 里的 <code class="language-plaintext highlighter-rouge">@Cursor</code> 要改成 <code class="language-plaintext highlighter-rouge">@Build</code>，命令行和 API 自动化不受影响。这篇把官方公告逐条拆开，哪些要改、哪些原样能用、提速 3 倍到底指哪块，一次说清。</p>
+</blockquote>
+
+<p>今天早上你可能在 Slack 里 <code class="language-plaintext highlighter-rouge">@Cursor</code> 提了个需求，机器人照常回了。再过几天这样做可能就没反应。</p>
+
+<p>从 12 月 7 日起，在 Slack、GitHub、Linear、Jira 里召唤智能体，名字要换成 <code class="language-plaintext highlighter-rouge">@Build</code>。</p>
+
+<p>11 月 30 日，SpaceXSI 和 Cursor 的编程产品合并到同一个品牌：Grok Build。</p>
+
+<p>Cursor 桌面应用改名，原有的 Grok Build TUI 变成配套的终端产品。</p>
+
+<p>名字换了，但真正需要你动手的，只有三处。</p>
+
+<p>先把最要紧的说了：命令行和 API 里调用 <code class="language-plaintext highlighter-rouge">agent</code> 的自动化脚本，按原样继续跑，不用动。</p>
+
+<h2 id="改名到底改了什么">改名到底改了什么</h2>
+
+<p>先看全景。Grok 把产品线排成了一列：通用对话叫 Grok，编程叫 Grok Build，做知识工作的 AI 队友叫 Grok Bot。</p>
+
+<p>语音图像等模型能力叫 Grok API，面向智能体的代码仓库叫 Grok Origin。</p>
+
+<p>Cursor 落在 Grok Build 这个格子里。官方公告里写得很明白，IDE、你已有的智能体会话、第三方模型支持，都和以前一样。</p>
+
+<p>Cursor 的 logo 也还留着。你打开桌面应用，界面还是那个界面。</p>
+
+<p>为什么还要单独写这篇？因为“名字变了”这句话底下压着三层不同的东西：协作平台的提及名、终端工具的能力、桌面端的性能口径。</p>
+
+<p>混在一起看，容易要么什么都不改，要么把整个工作流推倒重来。</p>
+
+<p><img src="/imgs/202612/2026-12-01-cursor-renamed-grok-build-diagram-1.png" alt="Grok Build 桌面端与 TUI 迁移结构图" /></p>
+
+<h2 id="第一处12-月-7-日改-build">第一处：12 月 7 日改 @Build</h2>
+
+<p>这是唯一带硬截止日期的改动。</p>
+
+<p>如果你在 Slack、GitHub、Linear、Jira 或其他协作应用里用 <code class="language-plaintext highlighter-rouge">@Cursor</code> 提及智能体，12 月 7 日起要改成 <code class="language-plaintext highlighter-rouge">@Build</code>。</p>
+
+<p>公告原话是，从 12 月 7 日起改用 @Build。至于旧名字会不会继续兼容一段时间，公告没有交代。</p>
+
+<p>你可能会问：我在 CI 里用 <code class="language-plaintext highlighter-rouge">@Cursor</code> 触发过代码审查，算不算？</p>
+
+<p>算。只要在 Slack 或 GitHub 的评论、工单里打这个标记，就属于要改的范围。</p>
+
+<p>最省事的办法，是现在就去各平台的搜索框里搜 <code class="language-plaintext highlighter-rouge">@Cursor</code>，把自动化模板、issue 模板、值班手册里的提及统一替换一遍。</p>
+
+<p>命令行和 API 里调用 <code class="language-plaintext highlighter-rouge">agent</code> 的脚本不受影响。公告专门留了一句，明确说这些自动化照旧工作。</p>
+
+<p>这条边界很重要——它意味着你不用连夜审查全部脚本，只要处理“人肉打 @ 标记”的那部分。</p>
+
+<p>这也是我对这次改名最在意的地方。工具改名是厂商的事，但自动化里写死的那个字符串是你的资产，改漏一处，出问题的时候往往没人第一时间想到是名字变了。</p>
+
+<h2 id="第二处终端用户的三个新命令">第二处：终端用户的三个新命令</h2>
+
+<p>如果你是 Cursor CLI 用户，改名之后你拿到的是 Grok Build TUI。界面保持原样，底下换成了改进版的 Cursor 智能体框架。</p>
+
+<p>对你来说，真正的新东西在迁移上。官方给了三个命令：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+</pre></td><td class="rouge-code"><pre>/import-claude      <span class="c"># 导入 Claude Code 的权限、MCP、Hooks</span>
+/resume-claude      <span class="c"># 接着跑之前的 Claude Code 会话</span>
+/resume-codex       <span class="c"># 接着跑之前的 Codex 会话</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>第一条把 Claude Code 的配置一次带过来，包括权限设置、环境变量、MCP 服务器和 hooks。后两条让你在 Grok Build 里续上原来的会话。</p>
+
+<p>如果你之前同时用两三套终端工具，这几条命令省的是重新配环境的时间。</p>
+
+<p>TUI 还多了几项能力。第三方模型支持，Anthropic、Google 和开源模型都能在终端里直接选。</p>
+
+<p>代码模式和工作流，把大任务拆开、分给上百个智能体并行做，校验完汇总成一份报告。</p>
+
+<p>动态记忆让下一次会话从上一次停下的地方开始；智能体之间可以直接通信，子任务互相解锁，你随时能插进去调整。</p>
+
+<p>还有一条看着不起眼、实际很解决痛点的：通过 SSH 启动的智能体，合上笔记本也会继续跑。</p>
+
+<p>远程控制则反过来——会话从本机起，你可以在手机上接着指挥，但命令、文件修改和测试仍然在本机执行。</p>
+
+<p><img src="/imgs/202612/2026-12-01-cursor-renamed-grok-build-infographic-1.jpg" alt="改名后要动的三处与保持不变的部分" /></p>
+
+<h2 id="第三处别把-3-倍当成全局提速">第三处：别把 3 倍当成全局提速</h2>
+
+<p>改名公告出去之后，传播最广的是一句“快了 3 到 10 倍”。据媒体转述，这句话出自官方在 X 上的宣传推文，我没有读到原帖。</p>
+
+<p>公告正文里没有这个数字。正文写的是：新重写的 Agents Window 加载更快、内存占用更低，交互响应是原来的 3 倍。</p>
+
+<p>范围限定得很清楚——是那个智能体窗口，不是整个编辑器。</p>
+
+<p>具体做了什么？把计算密集的任务挪到独立的工作线程，让渲染线程专心响应用户输入。</p>
+
+<p>同时把 Agents Window 从 IDE 的 VS Code 内部实现里摘出来，按“同时管理几十到上百个智能体”重新设计。</p>
+
+<p>长会话之间切换过去要等几秒，现在接近瞬时。网页版也换成了同一套底座。</p>
+
+<p>这里有个容易被跳过的追问：3 倍是有基准测试支撑的吗？</p>
+
+<p>没有。公告没给对照基线、测试条件或测量方法。</p>
+
+<p>更稳妥的读法是：官方声称在智能体窗口的交互响应上有明显改善，目前处于公开测试，未来几周才扩大推送。你要是打算拿这个数字做团队采购的依据，等自己实测一轮更靠谱。</p>
+
+<p>不过公告里有个细节挺有意思：这次重写是团队用自家 Grok Build 的 Projects 功能做的。</p>
+
+<p>一小组工程师、产品经理和设计师在同一个项目空间里共享上下文、协调多个智能体，原计划几个月的工作几周完成。</p>
+
+<p>没有给出项目数据，所以这更像是产品自证，不是可复核的实验结果。</p>
+
+<h2 id="谁需要真的动手">谁需要真的动手</h2>
+
+<p>把上面的内容按人群拆一下，你会发现要动的没多少人。</p>
+
+<p>只用桌面应用写代码的个人开发者，基本什么都不用改。会话在，第三方模型在，界面也在。新 Agents Window 正在灰度，想试就打开公测。</p>
+
+<p>用 Slack、GitHub、Linear、Jira 协作的团队，12 月 7 日前把 <code class="language-plaintext highlighter-rouge">@Cursor</code> 换成 <code class="language-plaintext highlighter-rouge">@Build</code>，这是唯一硬性的动作。</p>
+
+<p>Cursor CLI 或 Claude Code、Codex 的重度用户，值得花十分钟试三条迁移命令。配置能带过来，会话能续上；配置简单的话，迁移成本不高。</p>
+
+<p>真正要多想一步的，是把自动化绑在某一套终端工具上的团队。这次改名暴露了一个老问题：配置和会话能不能带走，决定了你换工具的成本。</p>
+
+<p>Grok Build 提供了导入和续接命令，算是把门留着了；但你的 hooks、MCP 配置和自定义工作流，最好还是在自己的版本库里留一份能重建的源。</p>
+
+<p>回到最开始那个问题：名字换了，你要做什么？改一个 <code class="language-plaintext highlighter-rouge">@</code>，试三条命令，把 3 倍这个数字放回它该在的位置。剩下的，等公测推完再看。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://grok.com/news/cursor-is-now-grok-build">Cursor is now Grok Build</a> — Grok 官方公告，2026-11-30</li>
+  <li><a href="https://forum.cursor.com/t/cursor-is-now-grok-build/179623">Cursor is now Grok Build（社区公告）</a> — Cursor 社区论坛，2026-11-30</li>
+  <li><a href="https://cursor.com/changelog">What’s New in Cursor</a> — Cursor 官方更新日志</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="Cursor" /><category term="Grok Build" /><category term="AI编程" /><category term="Agent" /><category term="工具迁移" /><summary type="html"><![CDATA[摘要：12 月 7 日起 Slack、GitHub 里的 @Cursor 要改成 @Build，命令行和 API 自动化不受影响。这篇把官方公告逐条拆开，哪些要改、哪些原样能用、提速 3 倍到底指哪块，一次说清。]]></summary></entry><entry><title type="html">虚拟线程下 ThreadLocal 的三个坑</title><link href="https://tangyuewei.com/posts/virtual-thread-threadlocal-pitfalls/" rel="alternate" type="text/html" title="虚拟线程下 ThreadLocal 的三个坑" /><published>2026-11-29T12:09:00+08:00</published><updated>2026-11-29T12:09:00+08:00</updated><id>https://tangyuewei.com/posts/virtual-thread-threadlocal-pitfalls</id><content type="html" xml:base="https://tangyuewei.com/posts/virtual-thread-threadlocal-pitfalls/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：切到虚拟线程，ThreadLocal 一行没动，行为却变了。实测 20 万虚拟线程，常见写法多吃 250 MB 内存。内存放大、上下文传不过去、ScopedValue 不是万能替代，三个坑和可复现的实测代码都在这。</p>
+</blockquote>
+
+<p>你把项目切到虚拟线程，压测跑起来，QPS 上去了。然后内存报警，或者日志里的 userId 莫名其妙成了 null。你回头看代码，ThreadLocal 一行没动。</p>
+
+<p>问题就出在这——ThreadLocal 一行没动，但它脚下的线程换了。</p>
+
+<h2 id="第一个坑内存被放大">第一个坑：内存被放大</h2>
+
+<p>JEP 444 里有一句提醒，很多人扫过去了。官方说，虚拟线程支持 ThreadLocal，但因为虚拟线程可以非常多，用 ThreadLocal 要”经过仔细考虑”。</p>
+
+<p>JDK 自己就把 java.base 里大量 ThreadLocal 用法的内存占用降了下来，为的就是应对百万级线程。</p>
+
+<p>话比较绕，翻译成你能用的话：ThreadLocal 是每线程一份副本的。平台线程就那么几百个，一份副本占 1KB，微不足道。</p>
+
+<p>虚拟线程能开到几十万，副本数跟着线程数走，乘起来就是另一个量级。</p>
+
+<p>我在本机跑了个数。JDK 21.0.10，20 万个虚拟线程，每个线程阻塞住不退出，往 ThreadLocal 里塞一个 1KB 数组，量峰值堆内存：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>写法</th>
+      <th>存活期内存增量</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>空虚拟线程，什么都不塞</td>
+      <td>约 163–211 MB</td>
+    </tr>
+    <tr>
+      <td>每个线程 <code class="language-plaintext highlighter-rouge">new byte[1024]</code> 塞进 ThreadLocal</td>
+      <td>约 462 MB</td>
+    </tr>
+    <tr>
+      <td>所有线程共享同一个 1KB 数组</td>
+      <td>约 208 MB</td>
+    </tr>
+  </tbody>
+</table>
+
+<p><img src="/imgs/202611/2026-11-29-virtual-thread-threadlocal-pitfalls-diagram-2.png" alt="20 万虚拟线程存活期内存增量实测对比" /></p>
+
+<p>看出问题了吗？多出来的 250 MB 左右，不是线程本身占的，是”每个线程各自 new 了一份”占的。空线程基线和”共享引用”那一行几乎一样，都在 200 MB 上下。</p>
+
+<p>等等，那是不是说 ThreadLocal 本身没问题，只是别往里放大对象？对了一半。</p>
+
+<p>真正的问题是很多人把 ThreadLocal 当成线程级的缓存用，往里塞上下文对象、服务定位器、临时大 Map。</p>
+
+<p>平台线程时代这是一个小 Map，虚拟线程时代这是 20 万个 Map。</p>
+
+<p>JEP 444 把这条写得很直白：别用 ThreadLocal 在共享同一线程的多个任务之间池化昂贵资源，虚拟线程本来就不该被池化，每个线程一辈子只跑一个任务。</p>
+
+<p>线程数一多，”每线程一份”这个设计假设就从优点变成了成本。</p>
+
+<h2 id="第二个坑上下文传不过去">第二个坑：上下文传不过去</h2>
+
+<p>这个坑更隐蔽，因为它不报错，只是值没了。</p>
+
+<p>我在主线程里 <code class="language-plaintext highlighter-rouge">TL.set("req-TL")</code>，然后开一个虚拟线程去读：</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="kd">static</span> <span class="kd">final</span> <span class="nc">ThreadLocal</span><span class="o">&lt;</span><span class="nc">String</span><span class="o">&gt;</span> <span class="no">TL</span> <span class="o">=</span> <span class="k">new</span> <span class="nc">ThreadLocal</span><span class="o">&lt;&gt;();</span>
+<span class="no">TL</span><span class="o">.</span><span class="na">set</span><span class="o">(</span><span class="s">"req-TL"</span><span class="o">);</span>
+<span class="nc">Thread</span><span class="o">.</span><span class="na">ofVirtual</span><span class="o">().</span><span class="na">start</span><span class="o">(()</span> <span class="o">-&gt;</span>
+    <span class="nc">System</span><span class="o">.</span><span class="na">out</span><span class="o">.</span><span class="na">println</span><span class="o">(</span><span class="no">TL</span><span class="o">.</span><span class="na">get</span><span class="o">())</span>   <span class="c1">// 输出 null</span>
+<span class="o">).</span><span class="na">join</span><span class="o">();</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>输出是 null。你可能会愣一下：同一个进程，主线程设的值，子线程怎么读不到？</p>
+
+<p>因为虚拟线程也是 Thread 的实例，有自己独立的 ThreadLocalMap。它不是从主线程 fork 出来的子线程，不继承父线程的 ThreadLocal。</p>
+
+<p>你原来在线程池里那套”请求进来先 set 一下，后面随便 get”的写法，一旦最外层换成虚拟线程，链条就从第一环断了。</p>
+
+<p>那 InheritableThreadLocal 呢？我测了，它能读到。但先别急着换。</p>
+
+<p>InheritableThreadLocal 是在线程创建的那一刻把父线程的值复制过来的，是一次快照。</p>
+
+<p>虚拟线程往往是任务来了才创建，创建时机跟你 set 的时机不一定对得上。</p>
+
+<p>而且官方在 JEP 506 里点名了它的毛病：子线程要为父线程写过的每个 ThreadLocal 都分配一份存储，线程一多，这笔内存开销很可观。</p>
+
+<p>所以这不是”换个类就完事”的问题。你要先想清楚：这个上下文是跟着线程走，还是跟着一次调用走。</p>
+
+<p><img src="/imgs/202611/2026-11-29-virtual-thread-threadlocal-pitfalls-diagram-1.png" alt="主线程上下文传给虚拟线程的三种路径" /></p>
+
+<h2 id="第三个坑scopedvalue-不是直接替换">第三个坑：ScopedValue 不是直接替换</h2>
+
+<p>官方给的替代方案是 ScopedValue。它在 JDK 20 孵化，21 到 24 一路预览，JDK 25 由 JEP 506 正式转正。</p>
+
+<p>核心特点三个：绑定一次不能改、生命周期由代码块限定、退出作用域自动销毁。听起来正好治 ThreadLocal 的病。</p>
+
+<p>但直接照搬会踩坑。我测了两种情况。</p>
+
+<p>在虚拟线程里 fork 子任务，子任务能读到父作用域的绑定：</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+</pre></td><td class="rouge-code"><pre><span class="nc">ScopedValue</span><span class="o">.</span><span class="na">where</span><span class="o">(</span><span class="no">SV</span><span class="o">,</span> <span class="s">"req-SV"</span><span class="o">).</span><span class="na">run</span><span class="o">(()</span> <span class="o">-&gt;</span> <span class="o">{</span>
+    <span class="k">try</span> <span class="o">(</span><span class="kt">var</span> <span class="n">scope</span> <span class="o">=</span> <span class="k">new</span> <span class="nc">StructuredTaskScope</span><span class="o">.</span><span class="na">ShutdownOnFailure</span><span class="o">())</span> <span class="o">{</span>
+        <span class="kt">var</span> <span class="n">sub</span> <span class="o">=</span> <span class="n">scope</span><span class="o">.</span><span class="na">fork</span><span class="o">(()</span> <span class="o">-&gt;</span> <span class="no">SV</span><span class="o">.</span><span class="na">get</span><span class="o">());</span>
+        <span class="n">scope</span><span class="o">.</span><span class="na">join</span><span class="o">();</span>
+        <span class="nc">System</span><span class="o">.</span><span class="na">out</span><span class="o">.</span><span class="na">println</span><span class="o">(</span><span class="n">sub</span><span class="o">.</span><span class="na">get</span><span class="o">());</span>   <span class="c1">// req-SV</span>
+    <span class="o">}</span>
+<span class="o">});</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>可如果你在绑定之后，再新起一个虚拟线程，那边读不到。得在新线程里重新 <code class="language-plaintext highlighter-rouge">ScopedValue.where(...)</code> 绑一次。它传的是”当前调用栈的下方”，不是”我这个线程往后新建的所有线程”。</p>
+
+<p>还有个反直觉的实测结果。同样 20 万虚拟线程，ScopedValue 共享一个 1KB 对象，存活期内存增量约 333 MB，比 ThreadLocal 共享引用的 208 MB 还高。</p>
+
+<p>这不是说 ScopedValue 更差。JDK 21 里它还是预览实现，绑定本身要建作用域数据结构，20 万次绑定不是免费的。这个数字提醒你一件事：换 API 不等于自动省内存，别拿它当性能银弹。</p>
+
+<p>ScopedValue 真正值钱的地方是生命周期和不可变性。作用域结束绑定就没了，你忘不了 remove；只有 <code class="language-plaintext highlighter-rouge">get</code> 没有 <code class="language-plaintext highlighter-rouge">set</code>，远处那段代码偷偷改值的可能也被堵死了。</p>
+
+<p>这些是正确性收益，不是性能收益。</p>
+
+<p>一张表把三者的边界摆清楚，你按场景挑：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>场景</th>
+      <th>该用什么</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>一次请求内传 userId、traceId</td>
+      <td>ScopedValue</td>
+    </tr>
+    <tr>
+      <td>每个线程独立缓存昂贵对象</td>
+      <td>别在虚拟线程里这么干</td>
+    </tr>
+    <tr>
+      <td>老代码，平台线程，能管住 remove</td>
+      <td>ThreadLocal 留着</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="升级前先认清一件事">升级前先认清一件事</h2>
+
+<p>回过头看，这三个坑其实是同一个根源：ThreadLocal 假设”线程少、活得久、会复用”，虚拟线程恰好反过来——”线程多、活得短、不复用”。假设一翻，同一个类的行为就变了。</p>
+
+<p>所以别急着动手改。先在启动参数上加一行 <code class="language-plaintext highlighter-rouge">-Djdk.traceVirtualThreadLocals=true</code>。这是 JEP 444 提供的诊断开关，哪个虚拟线程给 ThreadLocal 设了值，JVM 就打一份堆栈出来。</p>
+
+<p>拿这份堆栈去判断：哪些是真需要每线程一份的，哪些只是老习惯顺手 set 的。</p>
+
+<p>我自己的顺序是这样的：先用这个开关把 ThreadLocal 的用法捞出来，再按”跟着线程”还是”跟着调用”分类。</p>
+
+<p>跟着调用的换成 ScopedValue，真正每线程独立的评估一下能不能共享。</p>
+
+<p>内存那条实测先别当成普适结论。它是 JDK 21、20 万线程、1KB 负载下的本机数据，你的负载得自己压一遍。</p>
+
+<p>同源的坑之前聊过一个：虚拟线程默认开启之后，HikariCP 连接池会先被打满。那次是连接数没跟上，这次是上下文和内存没跟上。虚拟线程把并发门槛降下来了，但原来那些”线程稀缺”时代形成的假设，得一个一个重新验。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://openjdk.org/jeps/444">JEP 444: Virtual Threads</a> — OpenJDK，Thread-local variables 小节</li>
+  <li><a href="https://openjdk.org/jeps/506">JEP 506: Scoped Values</a> — OpenJDK，JDK 25 正式版</li>
+  <li><a href="https://openjdk.org/jeps/505">JEP 505: Structured Concurrency</a> — OpenJDK</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="性能调优" /><category term="虚拟线程" /><category term="ThreadLocal" /><category term="ScopedValue" /><category term="Java" /><category term="并发" /><summary type="html"><![CDATA[摘要：切到虚拟线程，ThreadLocal 一行没动，行为却变了。实测 20 万虚拟线程，常见写法多吃 250 MB 内存。内存放大、上下文传不过去、ScopedValue 不是万能替代，三个坑和可复现的实测代码都在这。]]></summary><media:thumbnail xmlns:media="http://search.yahoo.com/mrss/" url="https://tangyuewei.com/%7B%22src%22=%3E%22/imgs/202611/2026-11-29-virtual-thread-threadlocal-pitfalls.png%22%7D" /><media:content medium="image" url="https://tangyuewei.com/%7B%22src%22=%3E%22/imgs/202611/2026-11-29-virtual-thread-threadlocal-pitfalls.png%22%7D" xmlns:media="http://search.yahoo.com/mrss/" /></entry><entry><title type="html">前端和后端，转 AI 全栈怎么转</title><link href="https://tangyuewei.com/posts/frontend-backend-ai-fullstack/" rel="alternate" type="text/html" title="前端和后端，转 AI 全栈怎么转" /><published>2026-11-27T11:53:00+08:00</published><updated>2026-11-27T11:53:00+08:00</updated><id>https://tangyuewei.com/posts/frontend-backend-ai-fullstack</id><content type="html" xml:base="https://tangyuewei.com/posts/frontend-backend-ai-fullstack/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：转 AI 全栈，前端缺的是边界，后端缺的是不确定。两条路看着分岔，卡人的地方却是同一张验收单：你能做出东西，还得敢在上线单上签字。这篇分开讲各自怎么补，也说清最容易走错的那两步。</p>
+</blockquote>
+
+<p>这一周看到两份招聘启事，看完觉得挺有意思。</p>
+
+<p>一份挂的是前端岗，职责里写的却是 Agent 服务编排、多端 SDK、云平台。另一份挂的是后端，要求放在最后一行，有 LLM 应用开发经验优先。</p>
+
+<p>名字不一样，干的活其实是一件事——把 AI 功能从界面一路做到上线。</p>
+
+<p>两份 JD 摆在一起，比什么趋势报告都直白。</p>
+
+<p>先把结论放这儿。前端和后端转 AI 全栈，缺的东西不一样。</p>
+
+<p>前端缺的是边界，后端缺的是不确定。方向要是补反了，两边最后都卡在同一个地方——东西能做出来，就是不敢上线。</p>
+
+<p>我自己是写 Java 的。这一年多，把手上几个服务一个一个接上了界面。</p>
+
+<h2 id="招聘数据里这两条路早就分开了">招聘数据里，这两条路早就分开了</h2>
+
+<p>先看数据。</p>
+
+<p>2026 年 9 月，人才平台 Andela 发了一份<a href="https://www.andela.com/newsroom/andela-research-finds-that-53-of-ai-job-postings-seek-skills-that-dont-match-job-title-also-identifies-new-emerging-tech-roles">研究</a>，拆了财富 500 强的 47,101 份技术岗招聘启事，一共 2,026 项技能。</p>
+
+<p>标题写着“AI 工程师”“ML 工程师”的，有 1,832 份。这 1,832 份里头，53% 要求你会至少两种岗位的技能。</p>
+
+<p>研究负责人 Cory Hymel 跟 Stack Overflow 说了一句话，我觉得挺硬：</p>
+
+<blockquote>
+  <p>We didn’t see in the data this idea of a net generalist.</p>
+</blockquote>
+
+<p>翻成中文就是，数据里根本没有“什么都懂一点”的通才岗位。</p>
+
+<p>那企业到底想要什么人？报告里有个说法，叫技能渗漏。</p>
+
+<p>意思是，技能会从一条岗位的边界，慢慢渗到隔壁去。前端往产品定义那边渗，后端往“把模型部署进生产”那边渗。方向正好相反。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>出身</th>
+      <th>手上已经有的</th>
+      <th>要补的那块</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>前端</td>
+      <td>状态、交互、空态</td>
+      <td>数据边界与失败路径</td>
+    </tr>
+    <tr>
+      <td>后端</td>
+      <td>隔离、幂等、超时</td>
+      <td>非确定性与成本上限</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>两边都缺的那件东西，是签字。</p>
+
+<h2 id="前端缺的是边界">前端缺的是边界</h2>
+
+<p>先说个你肯定见过的场面。</p>
+
+<p>AI 帮你写完一个表单页，提交按钮有，loading 有，成功提示也有，看着挺完整。</p>
+
+<p>可断网了呢？接口返回 409 呢？用户手快，连点三次呢？</p>
+
+<p>这些状态，AI 不一定会写，但你一定会查。这是你的本钱，别丢。</p>
+
+<p>现在还多了一种情况，就是流式输出。</p>
+
+<p>首字还没到，是一种情况。中途断了，是另一种。正常收尾，又是一种。</p>
+
+<p>AI 写的流式界面，一般只处理开头和结尾。中间一断，它就在那儿一直转圈。</p>
+
+<p>这三种情况怎么区分，断了以后怎么重来，靠的还是你带过来的经验。</p>
+
+<p>真正的问题在另一头：页面拿到的那份数据，能不能给别人看。</p>
+
+<p>我举个真事。</p>
+
+<p>Next.js 16 在 2026 年 11 月发了个<a href="https://nextjs.org/blog/november-2026-security-release">安全版本</a>，修掉 CVE-2026-119790。受影响的是 16.3.0 到 16.4.4，16.4.5 修好。</p>
+
+<p>问题出在一个用了 <code class="language-plaintext highlighter-rouge">'use cache'</code> 的函数上。渲染的时候，它先被直接调了一次，后来又被 <code class="language-plaintext highlighter-rouge">unstable_cache()</code> 包了一层，又调了一次。</p>
+
+<p>冷启动那一下，跨请求去重让后一次调用搭了前一次的车，结果拿到了别的租户的数据。</p>
+
+<p>存缓存的时候，key 里没带区分租户的 root 参数。</p>
+
+<div class="language-ts highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="c1">// 示意：readSettings 内部是 'use cache'，外面又包了一层</span>
+<span class="k">export</span> <span class="kd">const</span> <span class="nx">getSettings</span> <span class="o">=</span> <span class="nx">unstable_cache</span><span class="p">(</span>
+  <span class="k">async</span> <span class="p">(</span><span class="nx">tenant</span><span class="p">:</span> <span class="kr">string</span><span class="p">)</span> <span class="o">=&gt;</span> <span class="nx">readSettings</span><span class="p">(</span><span class="nx">tenant</span><span class="p">),</span>
+  <span class="p">[</span><span class="dl">'</span><span class="s1">settings</span><span class="dl">'</span><span class="p">],</span>            <span class="c1">// 这层 key 里没有 tenant</span>
+<span class="p">);</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>你看，语法没错，类型也没错，AI 写出来也是这个样子。错的是隔离，key 里少了一个租户。</p>
+
+<p>按公告的说法，这种嵌套本来就该报错。只有冷启动那个窗口能漏过去，所以测试也抓不到。</p>
+
+<p>写页面的直觉是，缓存归框架管。做过多租户的直觉是，缓存 key 里必须带租户。</p>
+
+<p>前端转 AI 全栈，要装的就是后面这个直觉，不是再学一门语言。</p>
+
+<p>前端这边先说到这儿。后端是另一摊事。</p>
+
+<h2 id="后端缺的是不确定">后端缺的是不确定</h2>
+
+<p>隔离和失败路径，这是后端的老本行。幂等键、超时降级、补偿任务，写过几百遍。</p>
+
+<p>模型这东西，跟支付网关其实一个性质：会超时，会抽风，价格也会变。区别只有一个，它不保证同样的输入给你同样的输出。</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="c1">// 模型调用当外部依赖：限时、兜底，别让它拖死线程</span>
+<span class="kt">var</span> <span class="n">answer</span> <span class="o">=</span> <span class="nc">CompletableFuture</span>
+    <span class="o">.</span><span class="na">supplyAsync</span><span class="o">(()</span> <span class="o">-&gt;</span> <span class="n">llm</span><span class="o">.</span><span class="na">chat</span><span class="o">(</span><span class="n">prompt</span><span class="o">),</span> <span class="n">llmPool</span><span class="o">)</span>
+    <span class="o">.</span><span class="na">orTimeout</span><span class="o">(</span><span class="mi">20</span><span class="o">,</span> <span class="nc">TimeUnit</span><span class="o">.</span><span class="na">SECONDS</span><span class="o">)</span>
+    <span class="o">.</span><span class="na">exceptionally</span><span class="o">(</span><span class="n">e</span> <span class="o">-&gt;</span> <span class="n">fallback</span><span class="o">.</span><span class="na">answer</span><span class="o">(</span><span class="n">prompt</span><span class="o">));</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>这么写，产品会显得有点笨。模型挂了，就回一句“稍后再试”，它不会自己想办法。</p>
+
+<p>可笨一点，总比卡死强。</p>
+
+<p>真正难的不是这段代码，是代码后面那笔账。</p>
+
+<p>同一个请求，用户手一抖重试了两次，你到底扣几次费？</p>
+
+<p>这就是后端最容易漏的地方。模型的不确定，最后不体现在接口返回里，体现在账单上。</p>
+
+<p>解法不新鲜。给每次业务动作发一个幂等键，命中就直接返回上次的结果，token 也顺手省了。</p>
+
+<p>还有一处也容易漏。模型失败，别直接抛 500。</p>
+
+<p>页面分不清是服务挂了，还是参数错了，用户那边只看到一个白屏。</p>
+
+<h2 id="最后签字的只有你">最后签字的，只有你</h2>
+
+<p>前面这两块补完，还有一件事没人能替你干：把东西交出去，签上自己的名字。</p>
+
+<p>一个人负责上线，出了事，没人可推。</p>
+
+<p>日志里至少得有三样：request id、这次花了多少 token、端到端用了多少毫秒。</p>
+
+<p><img src="/imgs/202611/2026-11-27-frontend-backend-ai-fullstack-diagram-1.png" alt="一次请求经过的几处地方，标了小字的那几处得你自己签字" /></p>
+
+<p>这张单子，不会因为你出身前端还是后端，就变短一点。</p>
+
+<p><img src="/imgs/202611/2026-11-27-frontend-backend-ai-fullstack-infographic-1.jpg" alt="两条路径在验收这一步汇成一条" /></p>
+
+<p>有些路，我不建议走。</p>
+
+<p>前端那条，是跑去补 Java 分层、啃 Spring 全家桶。</p>
+
+<p>Andela 把“产品前端工程师”单列成一个新岗位，意思是前端要往产品定义上伸，不是往“再多会一门后端语言”上伸。</p>
+
+<p>后端那条，是跑去啃 PyTorch、预训练、显存估算。报告里给“LLM 应用工程师”的定义很清楚：基于基础模型做应用，不是训练基础模型。</p>
+
+<p>真想训模型，那是 MLOps 流水线工程师的活。</p>
+
+<p>这两条路看着不一样，最后都落到同一件事上：往上走一步，自己拿主意。</p>
+
+<p>装修这事最能说明白。AI 把墙刷了，地也铺了，看着像模像样。可水电是你自己验的，验收单上签字的也是你。</p>
+
+<p>门开在哪儿，插座留几个，跳闸了谁去合闸，这些它替不了。</p>
+
+<p>你现在就可以打开手上那个“AI 帮我写完”的页面，问自己三句话。</p>
+
+<p>数据库里换个租户 id，这页面会不会显示别人的数据？</p>
+
+<p>模型接口挂十分钟，用户看到的是什么？</p>
+
+<p>这个月账单翻了三倍，你从哪张图里能看出来？</p>
+
+<p>三句都答得上来，说明你已经跨过去了。答不上来，就是缺的那块还没补上。</p>
+
+<p>最后捋一遍。前端缺边界，后端缺不确定，补完以后，面对的是同一张单：你签不签得下去。</p>
+
+<p>顺序也别搞反。边界和兜底在前，界面在后。界面 AI 写得比你快，但验收这一步，它替不了你。</p>
+
+<p>下次再看 AI 全栈的 JD，先数一数它要你对哪一段负责，再数它要几门语言。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li>Andela：53% 的 AI 岗位要求与岗位名不符（2026-09-10）https://www.andela.com/newsroom/andela-research-finds-that-53-of-ai-job-postings-seek-skills-that-dont-match-job-title-also-identifies-new-emerging-tech-roles</li>
+  <li>A job by any other name：Cory Hymel 访谈与“净通才”判断 https://www.andela.com/publication/a-job-by-any-other-name</li>
+  <li>Next.js 2026 年 11 月安全版本说明 https://nextjs.org/blog/november-2026-security-release</li>
+  <li>GHSA-mfr8-8qww-v76h / CVE-2026-119790 https://github.com/advisories/GHSA-mfr8-8qww-v76h</li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="AI编程" /><category term="工程实践" /><category term="AI全栈" /><category term="前端转型" /><category term="后端转型" /><category term="LLM应用工程师" /><category term="招聘数据" /><category term="验收" /><summary type="html"><![CDATA[摘要：转 AI 全栈，前端缺的是边界，后端缺的是不确定。两条路看着分岔，卡人的地方却是同一张验收单：你能做出东西，还得敢在上线单上签字。这篇分开讲各自怎么补，也说清最容易走错的那两步。]]></summary><media:thumbnail xmlns:media="http://search.yahoo.com/mrss/" url="https://tangyuewei.com/%7B%22src%22=%3E%22/imgs/202611/2026-11-27-frontend-backend-ai-fullstack.png%22%7D" /><media:content medium="image" url="https://tangyuewei.com/%7B%22src%22=%3E%22/imgs/202611/2026-11-27-frontend-backend-ai-fullstack.png%22%7D" xmlns:media="http://search.yahoo.com/mrss/" /></entry></feed>
