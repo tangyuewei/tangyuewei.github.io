@@ -1,0 +1,1475 @@
+<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom" xml:lang="zh-CN"><generator uri="https://jekyllrb.com/" version="4.2.2">Jekyll</generator><link href="https://tangyuewei.com/feed.xml" rel="self" type="application/atom+xml" /><link href="https://tangyuewei.com/" rel="alternate" type="text/html" hreflang="zh-CN" /><updated>2026-12-26T10:56:53+08:00</updated><id>https://tangyuewei.com/feed.xml</id><title type="html">唐悦玮</title><subtitle>不以物喜，不以己悲。努力只是一种生活方式，先敬业，再乐业。</subtitle><entry><title type="html">Git 2.98 新开关：推送省了 18%</title><link href="https://tangyuewei.com/posts/git-2-98-connectivity-check/" rel="alternate" type="text/html" title="Git 2.98 新开关：推送省了 18%" /><published>2026-12-26T11:33:26+08:00</published><updated>2026-12-26T11:33:26+08:00</updated><id>https://tangyuewei.com/posts/git-2-98-connectivity-check</id><content type="html" xml:base="https://tangyuewei.com/posts/git-2-98-connectivity-check/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Git 2.98 新增 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code>，把推送前的连通性检查换成增量比对。我编译实测，20 万文件仓库的推送从 217ms 降到 178ms，并复现了 Git 3.0 预告的变更。</p>
+</blockquote>
+
+<p>12 月 21 日，Git 2.98.0 发布。版本号从 2.56.1 直接跳到 2.98。这不是笔误，是项目组故意的信号：Git 3.0 就在后面。</p>
+
+<p>3.0 会改三处默认值，新建仓库默认用 SHA-256 算对象 ID、默认用 reftable 存引用、从源码构建需要 Rust 工具链。</p>
+
+<p>官方博客把话撂在这儿了，工具维护者该开始测兼容性。</p>
+
+<p>但真正让日常开发有感觉的是这次的新开关 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code>。</p>
+
+<p>它管的是推送时服务端那一步“连通性检查”——确认这次送来的对象没缺、没断链。</p>
+
+<p>以前这步要把整棵目录树扫一遍，现在可以只比对变化的部分。</p>
+
+<p>我用一个 macOS Intel 机器实测了这套东西。结论先给：单文件改动推送到 20 万文件的仓库，中位耗时从 217ms 降到 178ms，省了约 18%。</p>
+
+<p>GitHub 官方在 11 个大型单体仓库上报告的数字是检查 CPU 下降 68% 到 98%。量级不可比，我的合成仓库和他们的真实单体不是一个规模，但方向一致。</p>
+
+<p><img src="/imgs/202612/2026-12-26-git-2-98-connectivity-check-diagram-1.png" alt="全量扫描与增量比对的遍历路径对照" /></p>
+
+<p>先说清这个检查在查什么。服务端接收一次推送时，会把新对象先放进一个隔离目录，等连通性检查和 <code class="language-plaintext highlighter-rouge">pre-receive</code> 钩子都通过了，才真正并进仓库。</p>
+
+<p>这道检查要回答的是：这次送来的提交，所能到达的每一个对象，是不是都齐了。</p>
+
+<p>旧做法是“全量扫描”。Git 从边界提交开始，把整棵目录树走一遍，逐个确认对象存在。</p>
+
+<p>仓库里有几十万个文件时，哪怕你这次只改了两个文件，它也要把那些没动过的目录重新读一遍。</p>
+
+<p>成本跟仓库规模成正比，而不是跟这次推送的规模成正比。这才是大仓库推送慢的真正原因。</p>
+
+<p>新做法叫“增量比对”。Git 从最旧的待检查提交往前推，把每个提交的顶层目录树跟它父提交的树比一遍。</p>
+
+<p>只有对象 ID 变了的条目才深入下去，一个没动过的大子目录只比一次。那么问题来了：凭什么父提交的那棵树就可以当基准，不也得好几棵一起比？</p>
+
+<p>我在源码里确认了这个机制。<code class="language-plaintext highlighter-rouge">tree-verify.c</code> 里的 <code class="language-plaintext highlighter-rouge">verify_tree()</code> 会先加载当前树，然后拿父提交的那棵树当“可信基线”扫一遍。</p>
+
+<p>命中的条目直接从待查列表里划掉，剩下的才逐个验证。</p>
+
+<p>父提交的树之所以可信，是因为祖先一定先于后代被验证过。</p>
+
+<p>这段逻辑只在新版本里存在。我拿本机 Homebrew 的 2.56.1 试过同一个命令，它连 <code class="language-plaintext highlighter-rouge">--connectivity-check</code> 这个选项都不认，直接报错退出。</p>
+
+<h2 id="开关怎么开值怎么选">开关怎么开，值怎么选</h2>
+
+<p>配置项在服务端仓库上，叫 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code>，三个取值：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre><span class="c"># 服务端裸库上执行</span>
+git <span class="nt">--git-dir</span><span class="o">=</span>/path/to/repo.git config transfer.connectivityCheck auto
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p><code class="language-plaintext highlighter-rouge">full</code> 是默认行为，也就是老的全量扫描。<code class="language-plaintext highlighter-rouge">incremental</code> 强制走增量比对。</p>
+
+<p><code class="language-plaintext highlighter-rouge">auto</code> 让 Git 自己判断，规则是：待检查的提交数不超过 1000 个走增量，超过就退回全量。也可以写成 <code class="language-plaintext highlighter-rouge">auto=500</code> 自己定阈值。</p>
+
+<p>为什么要有 <code class="language-plaintext highlighter-rouge">auto</code> 这个选项？因为增量比对是逐个提交进行的。</p>
+
+<p>一批提交如果很多，每个都要单独比对一次，反而可能比一次性全量扫描更慢。GitHub 官方博客里也是这么说的。</p>
+
+<p>这个 1000 的阈值具体是怎么算的？是数待检查的提交个数，还是数别的什么？我把这个阈值实测了一遍。</p>
+
+<p>构造两条分支，一条 999 个提交，一条 1001 个提交，分别推到全新的服务端裸库，同时开 <code class="language-plaintext highlighter-rouge">GIT_TRACE2_PERF</code> 记录服务端实际走了哪条路径：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>推送的提交数</th>
+      <th>auto 实际走的路径</th>
+      <th>增量比对加载的树</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>999</td>
+      <td>增量</td>
+      <td>2998 棵</td>
+    </tr>
+    <tr>
+      <td>1001</td>
+      <td>全量（回退）</td>
+      <td>不适用</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>999 和 1001 之间就是那条线，跟源码里写的 1000 完全对上。</p>
+
+<h2 id="20-万文件仓库上的实测">20 万文件仓库上的实测</h2>
+
+<p>先说实验怎么搭的，因为这决定了数字能信几分。</p>
+
+<p>我用 <code class="language-plaintext highlighter-rouge">git fast-import</code> 造了一个合成仓库：200 个目录，每个目录 1000 个文件，一共 20 万个文件。</p>
+
+<p>这个形状是照着 GitHub 官方博客里那组基准数据对齐的，他们用的是 20 万文件、200 目录。一份初始提交把所有文件放进去，之后每次只改其中一个文件。</p>
+
+<p>关键的一步是推送方式。这里有个坑，我一开始也踩了。</p>
+
+<p>用本地路径推送，比如 <code class="language-plaintext highlighter-rouge">git push /path/to/repo.git</code>，走的是 Git 的本地传输优化，根本不经过 <code class="language-plaintext highlighter-rouge">receive-pack</code>，连通性检查压根不会执行。</p>
+
+<p>我第一次用这个方式测，full 和 incremental 跑出来都是 0.26 秒左右，看着没差别，差一点就把这个选题毙了。</p>
+
+<p>换成 <code class="language-plaintext highlighter-rouge">file://</code> 协议才会强制走标准传输，服务端才会真的调起 <code class="language-plaintext highlighter-rouge">git-receive-pack</code>。</p>
+
+<p>不过还有第二个坑：<code class="language-plaintext highlighter-rouge">file://</code> 传输时，服务端跑的是 <code class="language-plaintext highlighter-rouge">PATH</code> 里找到的 <code class="language-plaintext highlighter-rouge">git-receive-pack</code>。</p>
+
+<p>我第一次测的时候，服务端实际执行的是 macOS 自带的 2.50.1。它不认识 <code class="language-plaintext highlighter-rouge">--connectivity-check</code> 这个参数，整个增量路径根本没跑起来。</p>
+
+<p>所以必须把新版本放到 <code class="language-plaintext highlighter-rouge">PATH</code> 前面。用 <code class="language-plaintext highlighter-rouge">GIT_TRACE2_PERF</code> 可以确认服务端跑的到底是哪一版：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre>| d1 | main | version | 2.98.0
+| d1 | main | cmd_name | receive-pack (push/receive-pack)
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>改对之后，五轮交错测试，每轮推一个只改了一行的提交：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>模式</th>
+      <th>五轮耗时（秒）</th>
+      <th>中位数</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>full</td>
+      <td>0.213 / 0.217 / 0.206 / 0.242 / 0.244</td>
+      <td>0.217</td>
+    </tr>
+    <tr>
+      <td>incremental</td>
+      <td>0.172 / 0.172 / 0.178 / 0.193 / 0.195</td>
+      <td>0.178</td>
+    </tr>
+    <tr>
+      <td>auto</td>
+      <td>0.172 / 0.171 / 0.180 / 0.199 / 0.186</td>
+      <td>0.180</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>增量比全量快了约 18%。<code class="language-plaintext highlighter-rouge">auto</code> 在这个场景下选的就是增量，数字跟手动指定增量基本一致。</p>
+
+<p>再看服务端内部到底干了多少活。trace2 里有一行埋点专门记录增量比对加载了多少棵树、检查了多少个 blob：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre>| tree-verify.c:427 | data | connectivity | trees_loaded:4
+| tree-verify.c:429 | data | connectivity | blobs_checked:1
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>改一个文件，服务端只加载了 4 棵树、检查了 1 个 blob。全量模式下这两行埋点根本不出现，因为走的是另一条代码路径。</p>
+
+<p>这个 4 棵树能对上：根目录树、变了的那一层 <code class="language-plaintext highlighter-rouge">d000</code>、目录里的那一项，加上作为可信基线的父提交树。</p>
+
+<p><img src="/imgs/202612/2026-12-26-git-2-98-connectivity-check-infographic-1.jpg" alt="两种查法的差别要点" /></p>
+
+<h2 id="但是你可能改不动它">但是，你可能改不动它</h2>
+
+<p>上面所有收益，都建立在“你能改服务端配置”这个前提上。</p>
+
+<p>那托管平台用的是什么策略？自己搭的服务端能不能照抄？</p>
+
+<p>如果你用的是 GitHub、GitLab 这种托管平台，服务端的配置不由你决定。</p>
+
+<p>GitHub 已经在自己的 Git 构建里用 <code class="language-plaintext highlighter-rouge">auto</code> 模式跑了这套补丁。</p>
+
+<p>公开数据是：11 个大型单体仓库的检查 CPU 下降 68% 到 98%，其中几个仓库处理推送的中位时间少了 1.5 到 3.3 秒。全站这项检查的 p95 从 147 毫秒降到 58 毫秒。</p>
+
+<p>注意这是 GitHub 自己部署的数据，不是独立基准。托管平台会不定期调整策略，你不能假设某个时刻的状态。</p>
+
+<p>自己搭的 GitLab、Gitea、或者裸 Git 服务端，那 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code> 就在你手里。</p>
+
+<p>改之前建议先在压测环境量一量自己仓库的收益。我这份数据是在合成的、树结构很规整的仓库上跑出来的，你的仓库如果是那种目录层级深、单目录文件少的形状，比例会不一样。</p>
+
+<p>还有个边界要交代清楚：clone、往空仓库推送、以及带 <code class="language-plaintext highlighter-rouge">--depth</code>、<code class="language-plaintext highlighter-rouge">--deepen</code> 这类参数设置新浅边界的 fetch，永远走全量检查。</p>
+
+<p>浅克隆没有“已有的可信边界”，增量比对没有可以拿来比对的父提交树。官方文档里写明了这一点，源码里 <code class="language-plaintext highlighter-rouge">is_deepening_fetch</code> 这个判断也是这么写的。</p>
+
+<h2 id="git-30-的三处默认值变更">Git 3.0 的三处默认值变更</h2>
+
+<p>说回开头那三件事。既然版本号跳了号，说明这些是要来的。</p>
+
+<p><strong>SHA-256 成为新仓库默认的对象 ID。</strong> 现在就可以测：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>git init <span class="nt">--object-format</span><span class="o">=</span>sha256
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我建了一个这样的仓库，提交之后对象 ID 长度是 64 位十六进制，不是传统的 40 位。</p>
+
+<p>我原以为老版本 Git 读不了这种仓库，拿 2.56.1 试了一下却发现不是问题，<code class="language-plaintext highlighter-rouge">git log</code> 和 <code class="language-plaintext highlighter-rouge">git ls-tree</code> 都正常。</p>
+
+<p>也就是说这层兼容性顾虑没有想象中那么严重，主要风险落在那些硬编码了 40 位长度的工具上。</p>
+
+<p>想查一个远端用的什么格式，2.98 加了个新命令：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>git ls-remote <span class="nt">--show-object-format</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>这个选项的价值在于处理空远端。远端一个引用都没有的时候，普通 <code class="language-plaintext highlighter-rouge">ls-remote</code> 输出是空的。</p>
+
+<p>你没法从对象 ID 的长度推断出它用的什么哈希，没有 ID 可看。新命令直接问远端要答案。</p>
+
+<p>我对空的 SHA-1 和 SHA-256 裸库各跑了一次，输出分别是 <code class="language-plaintext highlighter-rouge">object-format: sha1</code> 和 <code class="language-plaintext highlighter-rouge">object-format: sha256</code>。2.56.1 不支持这个选项。</p>
+
+<p><strong>reftable 成为新仓库默认的引用存储。</strong> 现在也能测：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>git init <span class="nt">--ref-format</span><span class="o">=</span>reftable
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>reftable 把引用存成二进制表文件，不再是 <code class="language-plaintext highlighter-rouge">.git/refs/</code> 目录下一堆松散文件。这对直接读 <code class="language-plaintext highlighter-rouge">.git/refs/</code> 的第三方工具是破坏性变更，那些工具得改。</p>
+
+<p>2.56.1 支持这个选项，我建出来的仓库里能看到 <code class="language-plaintext highlighter-rouge">reftable/</code> 目录。</p>
+
+<p><strong>从源码构建需要 Rust。</strong> 这条影响的是构建环境，不是仓库内容。</p>
+
+<p>2.98.0 的源码里已经有一批 Rust 文件了，编译日志里能看到 <code class="language-plaintext highlighter-rouge">CARGO target/release/libgitcore.a</code> 这一行。</p>
+
+<p>但目前还能绕过去：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>make <span class="nv">NO_RUST</span><span class="o">=</span>1
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我实测过，这条命令能编出一个正常的 2.98.0 二进制。Git 3.0 才把这个后门关掉。</p>
+
+<h2 id="我建议你现在做什么">我建议你现在做什么</h2>
+
+<p>三件事，按优先级排。</p>
+
+<p>第一，如果你自己管着 Git 服务端，在压测环境量一量 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck auto</code> 的收益，然后把配置改过去。</p>
+
+<p>这是当下就有回报的改动，成本就是改一行配置。</p>
+
+<p>第二，扫一遍你的工具链里有没有直接读 <code class="language-plaintext highlighter-rouge">.git/refs/</code> 的脚本或工具。</p>
+
+<p>有的话现在改成用 <code class="language-plaintext highlighter-rouge">git for-each-ref</code> 之类的命令接口，别等 3.0 发布后在 CI 里炸。</p>
+
+<p>第三，如果你维护的是基于 SHA-1 的第三方库或者插件，用 <code class="language-plaintext highlighter-rouge">git init --object-format=sha256</code> 建个测试仓库跑一遍你的流程。</p>
+
+<p>现在测的成本是几分钟，3.0 发布后再测就是线上事故了。</p>
+
+<p>那什么时候动手最合适？Git 3.0 的具体日期官方还没定。</p>
+
+<p>发布计划是 2.99.0 之后再分两条线走：<code class="language-plaintext highlighter-rouge">3.0.0</code> 带新默认值，<code class="language-plaintext highlighter-rouge">2.99.1</code> 保留旧默认值。想稳妥过渡的团队可以先跟 <code class="language-plaintext highlighter-rouge">2.99.1</code> 那条线。</p>
+
+<hr />
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>Git 官方发布公告 [ANNOUNCE] Git v2.98.0（Junio C Hamano，2026-12-21）</li>
+  <li>GitHub Blog《Highlights from Git 2.98》（Elijah Newren，含官方基准数据与 Git 3.0 计划）</li>
+  <li>Git 源码 <code class="language-plaintext highlighter-rouge">tree-verify.c</code>（增量连通性检查实现）与 <code class="language-plaintext highlighter-rouge">builtin/rev-list.c</code>（auto 模式分派逻辑）</li>
+  <li>Git 官方文档 <code class="language-plaintext highlighter-rouge">git-receive-pack</code> 与 <code class="language-plaintext highlighter-rouge">git-ls-remote</code></li>
+  <li>本地实测：macOS Intel，Git 2.98.0 源码自编译（含 <code class="language-plaintext highlighter-rouge">NO_RUST=1</code> 对照）与 2.56.1、2.50.1 版本对照</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="Git" /><category term="Git 2.98" /><category term="connectivityCheck" /><category term="版本控制" /><category term="性能优化" /><summary type="html"><![CDATA[摘要：Git 2.98 新增 transfer.connectivityCheck，把推送前的连通性检查换成增量比对。我编译实测，20 万文件仓库的推送从 217ms 降到 178ms，并复现了 Git 3.0 预告的变更。]]></summary></entry><entry><title type="html">Rust 1.101：单函数优化别用反了</title><link href="https://tangyuewei.com/posts/rust-1-101-optimize-attribute/" rel="alternate" type="text/html" title="Rust 1.101：单函数优化别用反了" /><published>2026-12-25T10:27:00+08:00</published><updated>2026-12-25T10:27:00+08:00</updated><id>https://tangyuewei.com/posts/rust-1-101-optimize-attribute</id><content type="html" xml:base="https://tangyuewei.com/posts/rust-1-101-optimize-attribute/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Rust 1.101 把函数级优化属性转正了。本机实测：O3 下给函数标 size，只省 23 字节，耗时从 306 微秒涨到 711 微秒；反过来在 opt-level=z 里给热点函数标 speed，才划算。</p>
+</blockquote>
+
+<p>Rust 1.101.0 在 12 月 24 日发布，给函数级优化属性转了正。</p>
+
+<p>可选的有三个：<code class="language-plaintext highlighter-rouge">#[optimize(size)]</code>、<code class="language-plaintext highlighter-rouge">#[optimize(speed)]</code>、<code class="language-plaintext highlighter-rouge">#[optimize(none)]</code>。</p>
+
+<p>写上去，某个函数就能单独换一档优化策略，不再跟着整个 crate 的 <code class="language-plaintext highlighter-rouge">opt-level</code> 走。</p>
+
+<p>我在本机拿 1.100.1 和 1.101.0 各试了一遍。</p>
+
+<p>同一个函数加上 <code class="language-plaintext highlighter-rouge">#[optimize(size)]</code>，符号从 144 字节缩到 121 字节，只省 23 字节，单次调用耗时却从 306 微秒涨到 711 微秒。</p>
+
+<p>省 23 字节，慢 2.3 倍。要是这个函数躺在请求路径上，这笔买卖亏大了。那它到底该怎么用？</p>
+
+<h2 id="11001-直接不让编">1.100.1 直接不让编</h2>
+
+<p>在 1.100.1 上写这三个属性，编译器当场拦下来：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre>error[E0658]: the `optimize` attribute is an experimental feature
+  --&gt; src/main.rs:30:13
+   |
+30 | score_fn!(#[optimize(size)] score_size);
+   |             ^^^^^^^^
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>报错末尾给了跟踪 issue #54882。升到 1.101.0，同样的代码一次编过。</p>
+
+<p>它管的事不复杂。以前优化档位只能整个 crate 一起设：<code class="language-plaintext highlighter-rouge">opt-level</code> 填 2、3 求快，填 <code class="language-plaintext highlighter-rouge">s</code>、<code class="language-plaintext highlighter-rouge">z</code> 求小，0 不优化。现在单个函数可以自己标：</p>
+
+<div class="language-rust highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+8
+</pre></td><td class="rouge-code"><pre><span class="nd">#[optimize(size)]</span>   <span class="c1">// 全局求快也按体积优化</span>
+<span class="k">fn</span> <span class="nf">cold_path</span><span class="p">()</span> <span class="p">{</span> <span class="cm">/* ... */</span> <span class="p">}</span>
+
+<span class="nd">#[optimize(speed)]</span>  <span class="c1">// 全局求小也按速度优化</span>
+<span class="k">fn</span> <span class="nf">hot_loop</span><span class="p">()</span> <span class="p">{</span> <span class="cm">/* ... */</span> <span class="p">}</span>
+
+<span class="nd">#[optimize(none)]</span>   <span class="c1">// 只让这个函数基本不优化</span>
+<span class="k">fn</span> <span class="nf">debug_me</span><span class="p">()</span> <span class="p">{</span> <span class="cm">/* ... */</span> <span class="p">}</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>官方 release notes 补了两点：<code class="language-plaintext highlighter-rouge">none</code> 近似 <code class="language-plaintext highlighter-rouge">-Copt-level=0</code>；属性标在函数上时，函数体里定义的闭包也跟着走同一档。</p>
+
+<h2 id="四个标记两套全局档位">四个标记，两套全局档位</h2>
+
+<p>文档是文档，实际差多少得自己量。我把四种写法放进同一个 crate 跑了一遍。</p>
+
+<p>测试函数是一个 64KB 输入的哈希循环，带两处分支。</p>
+
+<p>四份副本只差一个 seed 常量，省得 LLVM 把一模一样的函数合并掉；每份都加 <code class="language-plaintext highlighter-rouge">#[inline(never)]</code>，免得被内联后量不到体积。</p>
+
+<p>编译用 rustc 1.101.0（2026-12-22 构建，本机 Intel Mac），全局分别设 <code class="language-plaintext highlighter-rouge">opt-level = 3</code> 和 <code class="language-plaintext highlighter-rouge">opt-level = "z"</code>。</p>
+
+<p>符号字节数用 <code class="language-plaintext highlighter-rouge">go tool nm -size</code> 读，耗时每版采样 6 次、每次 2000 轮调用，取中位数。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>函数标记</th>
+      <th>opt-level = 3</th>
+      <th>opt-level = “z”</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>不加</td>
+      <td>144 B / 306 µs</td>
+      <td>118 B / 715 µs</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">#[optimize(size)]</code></td>
+      <td>121 B / 711 µs</td>
+      <td>121 B / 704 µs</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">#[optimize(speed)]</code></td>
+      <td>144 B / 305 µs</td>
+      <td>144 B / 307 µs</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">#[optimize(none)]</code></td>
+      <td>279 B / 971 µs</td>
+      <td>279 B / 993 µs</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>先看 <code class="language-plaintext highlighter-rouge">opt-level = 3</code> 这列。</p>
+
+<p>不加标记是 144 字节、306 微秒；标 <code class="language-plaintext highlighter-rouge">size</code> 缩到 121 字节，耗时涨到 711 微秒。标 <code class="language-plaintext highlighter-rouge">speed</code> 和不标一模一样；标 <code class="language-plaintext highlighter-rouge">none</code> 涨到 279 字节、971 微秒。</p>
+
+<p>等等，标了 <code class="language-plaintext highlighter-rouge">speed</code> 为什么不快？全局本来就是速度档，再喊一遍加油当然没用。</p>
+
+<p>同理，全局已经是 <code class="language-plaintext highlighter-rouge">z</code> 时，标 <code class="language-plaintext highlighter-rouge">size</code> 也几乎白标：不标 118 字节，标了 121 字节，反而多出 3 字节。</p>
+
+<p>那反过来会怎样？全局 <code class="language-plaintext highlighter-rouge">z</code> 下，不标是 715 微秒；给函数标上 <code class="language-plaintext highlighter-rouge">speed</code>，掉到 307 微秒，快 2.33 倍，代价只是体积从 118 字节涨到 144 字节，多 26 字节。</p>
+
+<p>26 字节换 2.33 倍，和前面 23 字节换 2.32 倍变慢，是同一笔交易的两种算法。差别只在方向：你拿体积换速度，还是拿速度换体积。</p>
+
+<p><code class="language-plaintext highlighter-rouge">none</code> 那一行也别略过。它在 release 构建里一样生效，279 字节、971 微秒，比默认慢 3.17 倍。</p>
+
+<p>这个属性是给单个函数留的后门，用来在 release 里下断点、看变量，别留在请求路径上。</p>
+
+<p>开发构建呢？四个函数停在 449 到 464 字节，几乎没差别。文档里那句「只在开启优化的构建生效」不是客气话，<code class="language-plaintext highlighter-rouge">opt-level = 0</code> 时标了等于没标。</p>
+
+<p><img src="/imgs/202612/2026-12-25-rust-1-101-optimize-attribute-diagram-1.png" alt="四个标记在两套全局档位下的体积与耗时对照" /></p>
+
+<h2 id="别把它当开关">别把它当开关</h2>
+
+<p>官方公告写得很直白：这些属性和大多数优化控制一样，是给编译器的 hint，具体结果不保证。</p>
+
+<p>原话还举了个例子：标 <code class="language-plaintext highlighter-rouge">speed</code> 的函数，有时反而比标 <code class="language-plaintext highlighter-rouge">size</code> 的更小。</p>
+
+<p>我量到的数据对得上这句话。全局 <code class="language-plaintext highlighter-rouge">z</code> 时，标 <code class="language-plaintext highlighter-rouge">size</code> 的 121 字节比不标的 118 字节还大 3 字节。按体积标注，体积反而变大，这算不算说话不算数？</p>
+
+<p>不算。hint 的本义就是照着意图去试，不签合同。</p>
+
+<p>所以别拿 <code class="language-plaintext highlighter-rouge">#[optimize]</code> 去设计代码结构，它更像是给编译器留的备注：这个函数很冷，那个很热。备注管不管用，编完看一眼符号和耗时才知道。</p>
+
+<h2 id="该给谁标先看你在哪一档">该给谁标，先看你在哪一档</h2>
+
+<p>分三种情况看。</p>
+
+<p>全局 2 或 3 时，服务对延迟敏感，可以挑几个确定不热的函数标 <code class="language-plaintext highlighter-rouge">size</code>，比如错误信息格式化、启动时的配置解析。心理预期放低点，这次只省 16%，不是量级变化。</p>
+
+<p>全局 <code class="language-plaintext highlighter-rouge">s</code> 或 <code class="language-plaintext highlighter-rouge">z</code> 时，比如 CLI 工具、WASM 产物、边缘侧程序，去找真正吃时间的 1 到 2 个循环，给它们标 <code class="language-plaintext highlighter-rouge">speed</code>。</p>
+
+<p>多 26 字节换回 2.33 倍，是这三个属性里最值的一档用法。</p>
+
+<p>要在 release 构建里盯某个函数，临时标 <code class="language-plaintext highlighter-rouge">none</code>，查完删掉，别当常驻配置。</p>
+
+<p>还有一条边界得交代：属性改的是函数自己的优化策略，它不会替你选算法。</p>
+
+<p>一个 O(n²) 的循环标上 <code class="language-plaintext highlighter-rouge">speed</code> 还是 O(n²)，只是常数小一点。先确认瓶颈在编译器的取舍上，再动属性。</p>
+
+<p>想自己复核，命令不复杂。给每个变体加 <code class="language-plaintext highlighter-rouge">#[inline(never)]</code>，编完直接查符号：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre>cargo +1.101.0 build --release
+go tool nm -size target/release/optlab | grep score_
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>耗时用 <code class="language-plaintext highlighter-rouge">std::time::Instant</code> 包一层循环就能看出差别，记得把输入喂给 <code class="language-plaintext highlighter-rouge">black_box</code>，不然整个循环可能被优化掉。</p>
+
+<p><img src="/imgs/202612/2026-12-25-rust-1-101-optimize-attribute-infographic-1.jpg" alt="函数级优化标注的三条使用边界" /></p>
+
+<h2 id="回顾">回顾</h2>
+
+<p>回头看，这次实测记住三句话。</p>
+
+<p>Rust 1.101 让单个函数能单独调优化档位，1.100.1 上还报 E0658。</p>
+
+<p>属性只在全局档位和它不同时才有意义：O3 下标 <code class="language-plaintext highlighter-rouge">speed</code>、<code class="language-plaintext highlighter-rouge">z</code> 下标 <code class="language-plaintext highlighter-rouge">size</code>，都是白标。</p>
+
+<p>方向别反：O3 下标 <code class="language-plaintext highlighter-rouge">size</code>，省 23 字节换 2.32 倍变慢；<code class="language-plaintext highlighter-rouge">z</code> 下标 <code class="language-plaintext highlighter-rouge">speed</code>，多 26 字节换 2.33 倍变快。</p>
+
+<p>下次想把哪个函数单独拎出来优化，先问一句：它热不热，全局现在在哪一档？</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/">Announcing Rust 1.101.0</a></li>
+  <li><a href="https://doc.rust-lang.org/stable/releases.html">Rust 1.101.0 release notes</a></li>
+  <li><a href="https://github.com/rust-lang/rust/issues/54882">rust-lang/rust#54882: Tracking issue for the optimize attribute</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="Rust" /><category term="Rust 1.101" /><category term="编译器优化" /><category term="性能调优" /><category term="代码体积" /><summary type="html"><![CDATA[摘要：Rust 1.101 把函数级优化属性转正了。本机实测：O3 下给函数标 size，只省 23 字节，耗时从 306 微秒涨到 711 微秒；反过来在 opt-level=z 里给热点函数标 speed，才划算。]]></summary></entry><entry><title type="html">突发大对象下，JDK 25 慢了 5 倍</title><link href="https://tangyuewei.com/posts/jdk25-gc-heap-thrash/" rel="alternate" type="text/html" title="突发大对象下，JDK 25 慢了 5 倍" /><published>2026-12-24T09:15:00+08:00</published><updated>2026-12-24T09:15:00+08:00</updated><id>https://tangyuewei.com/posts/jdk25-gc-heap-thrash</id><content type="html" xml:base="https://tangyuewei.com/posts/jdk25-gc-heap-thrash/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：同一段代码在 JDK 25 上慢 5 倍，GC 暂停却几乎没变。本机交错实测 21、25、26，定位到堆在 247M 与 3959M 间反复扩缩，并给出三条能立刻用的参数和修复进度。</p>
+</blockquote>
+
+<p>你在把服务从 JDK 21 升到 25 LTS。压测跑完，吞吐掉了，第一反应是 GC 又拖慢了。</p>
+
+<p>翻 GC 日志却怪得很：每次暂停还是一毫秒上下，Full GC 次数甚至比 21 少。时间没花在 STW 上，那去了哪里？</p>
+
+<p>我用 OpenJDK 官方 issue 里的复现程序，在本机交错跑了三个版本。</p>
+
+<p>21.0.13.1、25.0.5.1、26.0.2.1 的中位耗时分别是 1.822 秒、9.751 秒、1.670 秒。JDK 25 慢了 5.35 倍，多出来的几乎全是 sys 时间。</p>
+
+<h2 id="慢的不是-gc-停顿">慢的不是 GC 停顿</h2>
+
+<p>先把账摊开。三组命令完全一样：</p>
+
+<p><code class="language-plaintext highlighter-rouge">-Xms256m -Xmx4g -XX:+UseSerialGC -XX:ActiveProcessorCount=3</code></p>
+
+<p>负载跑 600 轮哈希扩容，每轮分配约 132MB 随即死亡的大对象，每 100 轮调一次 <code class="language-plaintext highlighter-rouge">System.gc()</code>。每组交错跑 5 轮取中位数。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>版本</th>
+      <th>中位耗时</th>
+      <th>sys 时间</th>
+      <th>堆容量</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>21.0.13.1</td>
+      <td>1.822 s</td>
+      <td>0.02 s</td>
+      <td>247M 恒定</td>
+    </tr>
+    <tr>
+      <td>25.0.5.1+2</td>
+      <td>9.751 s</td>
+      <td>4.70 s</td>
+      <td>247M–3959M</td>
+    </tr>
+    <tr>
+      <td>26.0.2.1</td>
+      <td>1.670 s</td>
+      <td>0.06 s</td>
+      <td>247M–633M</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>GC 次数也值得看一眼：21 是 264 次 Young、270 次 Full，25 只剩 172 次 Young、13 次 Full，26 是 266 次 Young、6 次 Full。慢的版本 Full GC 反而最少。</p>
+
+<p>这些数是本机 Intel Mac 上的结果，和 issue 里的 Ubuntu、macOS 数字不完全相同。报告里 21 是 515ms、25 是 1248ms、26 是 435ms，差了 2.4 倍。</p>
+
+<p>机器不同，绝对耗时不能横比。堆容量跳变和 GC 次数却几乎一一对上。</p>
+
+<p>GC 停顿没变，为什么整个程序慢了这么多？sys 时间从 0.02 秒涨到 4.70 秒，page reclaims 从 4.3 万涨到 505 万。</p>
+
+<p>JDK 25 每轮都在跟操作系统要新的物理页，内核忙着提交和清零内存。</p>
+
+<p><code class="language-plaintext highlighter-rouge">Pause Full</code> 的单次耗时没变，官方报告的合计停顿是 171ms → 181ms。你盯着暂停时间调优，自然找不到线索。</p>
+
+<p><img src="/imgs/202612/2026-12-24-jdk25-gc-heap-thrash-diagram-1.png" alt="三版本堆容量变化对照" /></p>
+
+<h2 id="堆为什么来回扩缩">堆为什么来回扩缩</h2>
+
+<p>根子在 Serial GC 从 JDK 23 开始改的堆组织与自适应伸缩策略，JDK-8399608 的标题就写明了「因内存抖动导致约 3 倍墙钟时间回归」。</p>
+
+<p>那段负载每次 rehash 会造一个 128MB 数组加一个 4MB 数组。</p>
+
+<p>对象太大进不了 TLAB，直接落在老年代。老年代不够，堆就按 128MB 一档往上扩，从 247M 一路顶到 3959M。</p>
+
+<p>每 100 轮有一次 <code class="language-plaintext highlighter-rouge">System.gc()</code>。Full GC 结束时存活对象只有 1MB 左右。</p>
+
+<p><code class="language-plaintext highlighter-rouge">MaxHeapFreeRatio</code> 默认 70，策略便把堆缩回 <code class="language-plaintext highlighter-rouge">-Xms</code> 的 247M。下一波 132MB 突发分配来了，再从头扩一遍。</p>
+
+<p>为什么 JDK 21 没这现象？21 的堆容量钉在 247M，大对象直接走 Full GC 的路子，两代都不必反复改尺寸。</p>
+
+<p>JDK 26 则允许 eden 扩张，让这批短命大对象在年轻代里死掉，峰值只到 633M。</p>
+
+<p>PR #34434 把机制拆得更细。扩容时没预留这一次待分配对象所需的老年代空间，于是「先缩、马上再扩」。</p>
+
+<p><code class="language-plaintext highlighter-rouge">satisfy_failed_allocation()</code> 还会激进地把 eden 扩到刚好塞下大对象，紧接着一次年轻 GC 又把它晋升到老年代，连带老年代继续扩。</p>
+
+<p>所以这不是「JDK 25 的 Serial GC 坏了」，而是新伸缩策略碰上周期性大对象突发时的放大效应。</p>
+
+<p>你的服务会不会也中招？如果对象都小于几十 KB、堆也固定，大概率遇不到。</p>
+
+<h2 id="三条绕行参数怎么选">三条绕行参数怎么选</h2>
+
+<p>急不着升版本时，参数能先止血。我在 25.0.5.1 上把官方 issue 列的 workaround 实测了一遍。</p>
+
+<p>三条路各自要付什么代价？</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>参数</th>
+      <th>中位耗时</th>
+      <th>代价</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">-Xms4g -Xmx4g</code></td>
+      <td>1.950 s</td>
+      <td>常驻 4GB 内存</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">-XX:MaxHeapFreeRatio=100</code></td>
+      <td>3.190 s</td>
+      <td>只禁缩，仍慢 1.7 倍</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">-XX:+UseParallelGC -XX:-UseAdaptiveSizePolicy</code></td>
+      <td>2.753 s</td>
+      <td>关掉自适应，仅 Parallel 可用</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>固定堆最干净：耗时回到 1.95 秒，基本与 21 持平，堆容量始终 3959M。代价也直白，容器得真给它 4GB 内存，内存吃紧的小服务用不起。</p>
+
+<p><code class="language-plaintext highlighter-rouge">-XX:MaxHeapFreeRatio=100</code> 不让 Full GC 缩堆，听起来最省事，实测只从 9.75 秒降到 3.19 秒。</p>
+
+<p>堆仍有 22 个容量档在变动，因为激进扩容那一段没被拦住。</p>
+
+<p>换 ParallelGC 再关掉自适应策略，能降到 2.75 秒。注意 <code class="language-plaintext highlighter-rouge">-XX:-UseAdaptiveSizePolicy</code> 只对 ParallelGC 有意义。</p>
+
+<p>和 <code class="language-plaintext highlighter-rouge">-XX:+UseSerialGC</code> 一起开，启动会报「Multiple garbage collectors selected」。</p>
+
+<p>同样这批代码在 ParallelGC 下，JDK 25 中位 13.934 秒，JDK 21 是 2.155 秒，JDK 26 是 1.615 秒。</p>
+
+<p>两个收集器都中招，说明问题出在共用的堆伸缩思路上。</p>
+
+<p><img src="/imgs/202612/2026-12-24-jdk25-gc-heap-thrash-infographic-1.jpg" alt="现场排查清单" /></p>
+
+<h2 id="修复到哪一步了">修复到哪一步了</h2>
+
+<p>现在到底该升版本，还是先改参数？先看版本，再算内存账。</p>
+
+<p>Parallel 那一半已在 JDK 26 修掉，对应 JDK-8338977「Improve heap resizing heuristics」，本地 26.0.2.1 实测回到 1.670 秒。</p>
+
+<p>Serial 那一半从 JDK-8398934 拆成 JDK-8399608。修复 PR #34434 在 12 月 16 日提交，截至 12 月 22 日仍是 open，目标版本填的是 28。</p>
+
+<p>也就是说，今天跑 JDK 25 LTS 的 SerialGC，官方还没有已发布的补丁。</p>
+
+<p>PR 里的对照数据倒是给了信心：同一复现程序，改前 3.696 秒、峰值 497MiB，改后 1.251 秒、峰值 200.5MiB。</p>
+
+<p>排查顺序可以固定成三步。先看 GC 日志括号里的堆容量是不是反复跳，再对比 <code class="language-plaintext highlighter-rouge">real</code> 与 <code class="language-plaintext highlighter-rouge">sys</code> 确认瓶颈在内核提交内存。</p>
+
+<p>最后按容器内存上限选固定堆、禁缩参数，或者升到 26+。</p>
+
+<p>回头看这次升级，最容易误判的地方是把「变慢」归给 GC 暂停。暂停时间没动，动的是堆容量抖动带来的系统态开销。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://bugs.openjdk.org/browse/JDK-8398934">JDK-8398934: Serial/Parallel GC wall-time regression</a></li>
+  <li><a href="https://bugs.openjdk.org/browse/JDK-8399608">JDK-8399608: Serial ~3x wall-time regression due to memory thrashing</a></li>
+  <li><a href="https://github.com/openjdk/jdk/pull/34434">openjdk/jdk PR #34434: Serial sizing fix</a></li>
+  <li><a href="https://bugs.openjdk.org/browse/JDK-8338977">JDK-8338977: Parallel Improve heap resizing heuristics</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="工程实践" /><category term="JDK25" /><category term="SerialGC" /><category term="ParallelGC" /><category term="堆伸缩" /><category term="性能调优" /><summary type="html"><![CDATA[摘要：同一段代码在 JDK 25 上慢 5 倍，GC 暂停却几乎没变。本机交错实测 21、25、26，定位到堆在 247M 与 3959M 间反复扩缩，并给出三条能立刻用的参数和修复进度。]]></summary></entry><entry><title type="html">嵌套事务后，Hibernate 连接丢了</title><link href="https://tangyuewei.com/posts/spring-7-1-supports-nested-required-connection/" rel="alternate" type="text/html" title="嵌套事务后，Hibernate 连接丢了" /><published>2026-12-23T07:43:00+08:00</published><updated>2026-12-23T07:43:00+08:00</updated><id>https://tangyuewei.com/posts/spring-7-1-supports-nested-required-connection</id><content type="html" xml:base="https://tangyuewei.com/posts/spring-7-1-supports-nested-required-connection/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Spring 7.1.0 里，SUPPORTS 套 REQUIRED 事务后，外层 Hibernate Session 查询就抛空指针。实测定位到 manualDisconnect，7.1.1、7.0.12 已修复。</p>
+</blockquote>
+
+<p>你在维护一个从 Spring 6 升到 7 的服务，用的是 Spring 原生 Hibernate 集成，不是 JPA 的 EntityManager。</p>
+
+<p>某天一个只读的工单统计接口开始抛空指针，堆栈最底下那行是 <code class="language-plaintext highlighter-rouge">StatementPreparerImpl.connection()</code> 返回了 null。</p>
+
+<p>接口本身没改过。它先在 SUPPORTS 作用域里统计一次，中间调了写操作日志的方法，那个方法自己开了 REQUIRED 事务，回来再统计一次。第一次查询没问题，第二次直接炸。</p>
+
+<p>我拿 spring-orm 7.0.11、7.0.12、7.1.0、7.1.1 四个版本跑同一段代码，结果很整齐：7.0.11 和 7.1.0 必炸，7.0.12 和 7.1.1 全过。</p>
+
+<p>根因是挂起事务时一次多余的 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code>，官方已在 12 月 17 日发版修掉。如果你也在用 <code class="language-plaintext highlighter-rouge">SessionFactory.getCurrentSession()</code>，先查依赖树里的 <code class="language-plaintext highlighter-rouge">spring-orm</code> 版本。</p>
+
+<h2 id="一个只读方法怎么就空指针了">一个只读方法，怎么就空指针了</h2>
+
+<p>我把官方 issue 里的复现缩成一段最小代码。外层是 <code class="language-plaintext highlighter-rouge">PROPAGATION_SUPPORTS</code> 加只读，内层 <code class="language-plaintext highlighter-rouge">REQUIRED</code> 往 H2 内存库插一条工单记录，回到外层再数一次。</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+8
+</pre></td><td class="rouge-code"><pre><span class="n">outer</span><span class="o">.</span><span class="na">setPropagationBehavior</span><span class="o">(</span><span class="no">PROPAGATION_SUPPORTS</span><span class="o">);</span>
+<span class="n">outer</span><span class="o">.</span><span class="na">setReadOnly</span><span class="o">(</span><span class="kc">true</span><span class="o">);</span>
+<span class="n">outer</span><span class="o">.</span><span class="na">executeWithoutResult</span><span class="o">(</span><span class="n">s</span> <span class="o">-&gt;</span> <span class="o">{</span>
+    <span class="kt">long</span> <span class="n">before</span> <span class="o">=</span> <span class="n">openCases</span><span class="o">(</span><span class="n">sf</span><span class="o">);</span>
+    <span class="n">nested</span><span class="o">.</span><span class="na">executeWithoutResult</span><span class="o">(</span><span class="n">n</span> <span class="o">-&gt;</span>
+        <span class="n">sf</span><span class="o">.</span><span class="na">getCurrentSession</span><span class="o">().</span><span class="na">persist</span><span class="o">(</span><span class="k">new</span> <span class="nc">HelpdeskCase</span><span class="o">(</span><span class="s">"CASE-4102"</span><span class="o">)));</span>
+    <span class="kt">long</span> <span class="n">after</span> <span class="o">=</span> <span class="n">openCases</span><span class="o">(</span><span class="n">sf</span><span class="o">);</span>   <span class="c1">// 7.1.0 在这里抛 NPE</span>
+<span class="o">});</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>配套依赖是 Hibernate ORM 7.4.18.Final、H2 2.4.240、JDK 25。只换 <code class="language-plaintext highlighter-rouge">spring-orm</code> 的版本号，其余代码一字不动。</p>
+
+<p>对照组把外层改成 <code class="language-plaintext highlighter-rouge">PROPAGATION_REQUIRED</code>，同样跑一遍。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>spring-orm</th>
+      <th>外层 REQUIRED</th>
+      <th>外层 SUPPORTS</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>7.0.11</td>
+      <td>before=1, after=2</td>
+      <td>NPE</td>
+    </tr>
+    <tr>
+      <td>7.0.12</td>
+      <td>before=1, after=2</td>
+      <td>before=2, after=3</td>
+    </tr>
+    <tr>
+      <td>7.1.0</td>
+      <td>before=1, after=2</td>
+      <td>NPE</td>
+    </tr>
+    <tr>
+      <td>7.1.1</td>
+      <td>before=1, after=2</td>
+      <td>before=2, after=3</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>报错原文是 <code class="language-plaintext highlighter-rouge">java.lang.NullPointerException: Cannot invoke "java.sql.Connection.prepareStatement(String, int, int)"</code>，因为 <code class="language-plaintext highlighter-rouge">StatementPreparerImpl.connection()</code> 返回了 null。</p>
+
+<p>为什么外层换成 REQUIRED 就没事？内层 REQUIRED 直接加入外层事务，压根没有挂起和恢复这个动作。</p>
+
+<p><img src="/imgs/202612/2026-12-23-spring-7-1-supports-nested-required-connection-diagram-1.png" alt="挂起与恢复路径对照" /></p>
+
+<h2 id="挂起事务时谁把连接抹掉了">挂起事务时，谁把连接抹掉了</h2>
+
+<p>这条链子有三步，每一步都能在源码里对上。</p>
+
+<p>Spring 7.0 起，<code class="language-plaintext highlighter-rouge">SpringSessionContext.currentSession()</code> 用 <code class="language-plaintext highlighter-rouge">sessionFactory.withOptions().connection(DataSourceUtils.getConnection(dataSource)).openSession()</code> 创建 Session。</p>
+
+<p>连接是 Spring 传进去的，Hibernate 这边走的是 <code class="language-plaintext highlighter-rouge">LogicalConnectionProvidedImpl</code>。</p>
+
+<p>内层 REQUIRED 启动前要挂起外层同步，<code class="language-plaintext highlighter-rouge">SpringSessionSynchronization.suspend()</code> 调了 <code class="language-plaintext highlighter-rouge">getJdbcCoordinator().getLogicalConnection().manualDisconnect()</code>。对 Provided 实现来说，这一下就是把内部连接字段置空。</p>
+
+<p>内层提交后，<code class="language-plaintext highlighter-rouge">resume()</code> 只把 SessionHolder 重新绑回线程，没有调 <code class="language-plaintext highlighter-rouge">manualReconnect(...)</code>。Session 还在，连接没了，下一条查询自然拿到 null。</p>
+
+<p>那 JDBC 连接本身被关闭了吗？没有。<code class="language-plaintext highlighter-rouge">DataSourceUtils</code> 的 <code class="language-plaintext highlighter-rouge">ConnectionSynchronization</code> 一直握着这条连接，恢复时照常重绑。</p>
+
+<p>丢的只是 Session 对它的引用，不是数据库连接。这也是报错显得蹊跷的原因：连接池里连接好好的，Hibernate 却说自己没连接。</p>
+
+<p>6.2 为什么没这个问题？6.2 的 <code class="language-plaintext highlighter-rouge">org.springframework.orm.hibernate5.SpringSessionContext</code> 直接用 <code class="language-plaintext highlighter-rouge">sessionFactory.openSession()</code>，连接由 Hibernate 自己管。</p>
+
+<p>挂起时即使调了 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code>，下一条语句 Hibernate 会重新向数据源要一条。升到 7.0 改成外部提供连接之后，这个自愈能力就没了。</p>
+
+<h2 id="官方删掉了哪两行">官方删掉了哪两行</h2>
+
+<p>修复提交 <code class="language-plaintext highlighter-rouge">f1f34d4</code> 的标题是 <code class="language-plaintext highlighter-rouge">Remove manualDisconnect calls for SpringSessionContext alignment</code>。</p>
+
+<p>改动落在 <code class="language-plaintext highlighter-rouge">SpringSessionSynchronization</code> 的 <code class="language-plaintext highlighter-rouge">suspend()</code> 和 <code class="language-plaintext highlighter-rouge">beforeCompletion()</code>，两处 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code> 调用连同相关判断一起删掉。</p>
+
+<p>提交说明写得很直白：这两处是为了宽松 JTA 环境下让 JBoss 的 <code class="language-plaintext highlighter-rouge">on_close</code> 释放模式生效，而 7.0 已经有 <code class="language-plaintext highlighter-rouge">SpringJtaSessionContext</code> 接手，留着不再有用。</p>
+
+<p>同一次提交补了回归测试 <code class="language-plaintext highlighter-rouge">withSuspendedSession()</code>，跑的正是 SUPPORTS 里嵌独立事务、再回外层查 Session 的序列。</p>
+
+<p>删掉挂起时的清理，会不会让连接泄漏？不会。连接由 <code class="language-plaintext highlighter-rouge">DataSourceUtils</code> 的同步机制负责持有和释放，Session 只是借用方，不需要自己再断一次。</p>
+
+<p>修复进了 7.1.1 和 7.0.12，两个版本都在 12 月 17 日发布。</p>
+
+<p>只升 Spring Boot 版本号就够了吗？不一定。这个改动在 <code class="language-plaintext highlighter-rouge">spring-orm</code>，Boot 通过依赖管理决定它的实际版本。</p>
+
+<p>升完用 <code class="language-plaintext highlighter-rouge">mvn dependency:tree -Dincludes=org.springframework:spring-orm</code> 核对解析结果，别只看 pom 里的 Boot 号。</p>
+
+<h2 id="你的项目要不要紧">你的项目要不要紧</h2>
+
+<p>四个条件同时满足才会踩到：</p>
+
+<ul>
+  <li>代码里有 <code class="language-plaintext highlighter-rouge">SessionFactory.getCurrentSession()</code>，且 import 来自 <code class="language-plaintext highlighter-rouge">org.springframework.orm.jpa.hibernate</code>；</li>
+  <li>外层方法跑在 <code class="language-plaintext highlighter-rouge">SUPPORTS</code> 这类没有真实事务的作用域里（默认 <code class="language-plaintext highlighter-rouge">SYNCHRONIZATION_ALWAYS</code>）；</li>
+  <li>中间调了会新开事务的方法；</li>
+  <li>回到外层后还继续用这个 Session 查询。</li>
+</ul>
+
+<p>走 JPA <code class="language-plaintext highlighter-rouge">EntityManager</code> 的应用不受这条路径影响，官方 issue 也只报了原生 Hibernate 集成。</p>
+
+<p><img src="/imgs/202612/2026-12-23-spring-7-1-supports-nested-required-connection-infographic-1.jpg" alt="四步自查清单" /></p>
+
+<p>一时升不了级，怎么绕？把外层 <code class="language-plaintext highlighter-rouge">SUPPORTS</code> 改成 <code class="language-plaintext highlighter-rouge">REQUIRED</code>，内层事务直接加入，不触发挂起；或者把写日志那一步挪到外层作用域结束之后。</p>
+
+<p>代价也明显：外层变成真事务，只读方法也会占住数据库连接，高并发下得算这笔账。</p>
+
+<h2 id="这类坑怎么早点发现">这类坑怎么早点发现</h2>
+
+<p>把现象往前推一步，共性很清楚：挂起和恢复由 Spring 管，Session 里的连接引用由 Hibernate 管，两边各维护一份状态。</p>
+
+<p>7.0 改了连接的来源，却没同步改挂起时的清理动作，于是「挂起—恢复」这条平时不常走的分支断了。</p>
+
+<p>这类回归靠常规单测很难拦住，因为主路径全绿：外层有事务、内层加入、查询正常，只有「无事务的同步作用域 + 嵌套新事务 + 回到外层继续用」这一格会炸。</p>
+
+<p>你可以直接补一条回归测试：按开头那段序列建一个 H2 内存库，跑一次 SUPPORTS 套 REQUIRED，断言第二次查询能返回值。</p>
+
+<p>升级 <code class="language-plaintext highlighter-rouge">spring-orm</code> 前后各跑一遍，比翻 release notes 踏实。</p>
+
+<p>回到开头那个空指针：它不是 Hibernate 连接池出了问题，而是 Spring 7.0 把 Session 改成外部提供连接后，挂起时一次 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code> 抹掉了连接引用，恢复时没人接回去。</p>
+
+<p>四个版本实测对齐了官方结论，7.0.11 与 7.1.0 必现，7.0.12 与 7.1.1 已修。你手上要做的只有两件事，核对 <code class="language-plaintext highlighter-rouge">spring-orm</code> 的实际版本，给 SUPPORTS 嵌套事务补一条回归测试。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>Spring Framework Issue #37693：<a href="https://github.com/spring-projects/spring-framework/issues/37693">https://github.com/spring-projects/spring-framework/issues/37693</a></li>
+  <li>修复提交 f1f34d4：<a href="https://github.com/spring-projects/spring-framework/commit/f1f34d4">https://github.com/spring-projects/spring-framework/commit/f1f34d4</a></li>
+  <li>Spring Framework 7.1 Release Notes：<a href="https://github.com/spring-projects/spring-framework/wiki/Spring-Framework-7.1-Release-Notes">https://github.com/spring-projects/spring-framework/wiki/Spring-Framework-7.1-Release-Notes</a></li>
+  <li>官方 issue 附带的复现仓库：<a href="https://github.com/Voipfuture-GmbH/spring7-SpringSessionContext-PROPAGATION_SUPPORTS-bug">https://github.com/Voipfuture-GmbH/spring7-SpringSessionContext-PROPAGATION_SUPPORTS-bug</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="工程实践" /><category term="Spring Framework" /><category term="Hibernate" /><category term="事务传播" /><category term="SessionFactory" /><category term="升级踩坑" /><summary type="html"><![CDATA[摘要：Spring 7.1.0 里，SUPPORTS 套 REQUIRED 事务后，外层 Hibernate Session 查询就抛空指针。实测定位到 manualDisconnect，7.1.1、7.0.12 已修复。]]></summary></entry><entry><title type="html">V 0.5.3：int 从 4 字节变 8 字节</title><link href="https://tangyuewei.com/posts/v-0-5-3-int-width-64bit/" rel="alternate" type="text/html" title="V 0.5.3：int 从 4 字节变 8 字节" /><published>2026-12-22T09:53:26+08:00</published><updated>2026-12-22T09:53:26+08:00</updated><id>https://tangyuewei.com/posts/v-0-5-3-int-width-64bit</id><content type="html" xml:base="https://tangyuewei.com/posts/v-0-5-3-int-width-64bit/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：V 0.5.3 把 int 从固定 4 字节改成跟随平台宽度，64 位机器上变 8 字节。我用两版实测：结构体从 8 字节变 16 字节，落盘值 300 从 4 字节变 8 字节。编译器不吭声，数据却变了。文里给出定宽类型改法和核对清单。</p>
+</blockquote>
+
+<p>把 V 从 0.5.2 升到 0.5.3，代码一行没动，编译全过。可程序写出来的二进制文件，比上一版多了一半字节。</p>
+
+<p>我拿两个版本实测了一遍：<code class="language-plaintext highlighter-rouge">sizeof(int)</code> 从 4 变成 8。64 位机器上，int 不再固定 32 位，而是跟着指针宽度走。</p>
+
+<p>它不报错，不崩溃，只是让你写出去的数据悄悄换了形状。</p>
+
+<p>编译过了，是不是就没事了？</p>
+
+<h2 id="编译过了数据却对不上">编译过了，数据却对不上</h2>
+
+<p>先看最直观的一处。同一段结构体，两个版本算出来的大小不一样：</p>
+
+<pre><code class="language-v">struct Packet {
+    flag u8
+    count int
+}
+println('${sizeof(Packet)}')
+</code></pre>
+
+<p>0.5.2 打印 8，0.5.3 打印 16。字段没改，<code class="language-plaintext highlighter-rouge">u8</code> 还是 1 字节，变的是 int。</p>
+
+<p>结构体里多出来的 4 字节，是从 int 身上长出来的。</p>
+
+<p>这事危险就危险在，编译器一个字都不提醒你。旧版写的文件、旧版定义好的网络包、跟 C 库对齐的内存布局，升级后全对不上了。</p>
+
+<p><img src="/imgs/202612/2026-12-22-v-0-5-3-int-width-64bit-diagram-1.png" alt="V 0.5.2 与 0.5.3 的 int 位宽与内存布局对照" /></p>
+
+<h2 id="int-到底变在哪">int 到底变在哪</h2>
+
+<p>官方 CHANGELOG 里有一条写得清楚：V3 让 int 在 64 位目标上变成 i64，32 位目标上是 i32，编号 #28293。</p>
+
+<p>配套还有几条。新增跟随平台宽度的 uint（#28682）；isize 和 usize 弃用，改用 int 和 uint（#31113）。</p>
+
+<p>另外两条是删除：旧 json 模块移除，换 json2（#29112）；byte 类型删除，只留 u8（#29141）。</p>
+
+<p>所以这不是一次改动，是一组。int 变宽只是最显眼的那条。</p>
+
+<p>我把两版的类型宽度量了一遍：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>类型</th>
+      <th>0.5.2</th>
+      <th>0.5.3</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>int</td>
+      <td>4</td>
+      <td>8</td>
+    </tr>
+    <tr>
+      <td>i32</td>
+      <td>4</td>
+      <td>4</td>
+    </tr>
+    <tr>
+      <td>i64</td>
+      <td>8</td>
+      <td>8</td>
+    </tr>
+    <tr>
+      <td>u8</td>
+      <td>1</td>
+      <td>1</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>要拿确定的宽度，就用 i32、i64、u8 这些定宽类型。它们在两版里一模一样。</p>
+
+<h2 id="同一份数据两个字节数">同一份数据，两个字节数</h2>
+
+<p>心里有个数之后，看落盘这一段。我把整数 300 按 int 的字节数写进文件：</p>
+
+<pre><code class="language-v">n := 300
+for i in 0 .. sizeof(int) {
+    b := u8((n &gt;&gt; (i * 8)) &amp; 0xff)
+    f.write([b])
+}
+</code></pre>
+
+<p>0.5.2 写出 4 字节：<code class="language-plaintext highlighter-rouge">2c 01 00 00</code>。0.5.3 写出 8 字节：<code class="language-plaintext highlighter-rouge">2c 01 00 00 00 00 00 00</code>。</p>
+
+<p>值都是 300，文件长度差了一倍。</p>
+
+<p>这 4 个字节的差，到底会出在哪？</p>
+
+<p>二进制文件格式、定长网络协议、内存映射文件、跨语言 FFI、缓存序列化，这些场景都会踩到。</p>
+
+<p>只要把 int 当成固定宽度来读写，升级后就会错位。</p>
+
+<p>数组也会中招。<code class="language-plaintext highlighter-rouge">[1, 2, 3]</code> 的元素，0.5.2 是 4 字节，0.5.3 是 8 字节。同一段数组，内存占用直接翻倍。</p>
+
+<p>有个细节我得说实话。<code class="language-plaintext highlighter-rouge">sizeof(int)</code> 是 8，不代表你能直接写 30 亿。</p>
+
+<p>我试了 <code class="language-plaintext highlighter-rouge">big := 3000000000</code>，两版都报 overflow。字面量的推断上限没跟着放宽，得显式写 <code class="language-plaintext highlighter-rouge">i64(3000000000)</code>。</p>
+
+<p>反过来看旧版的坑：<code class="language-plaintext highlighter-rouge">i32(3000000000)</code> 在 0.5.2 里静默变成 -1294967296，不报错，值悄悄错了。</p>
+
+<h2 id="哪些地方会踩到">哪些地方会踩到</h2>
+
+<p>要命的不是编译错误。编译错误会拦住你，修完就过。</p>
+
+<p>要命的是那些能跑、结果不对的地方。你升级完，CI 全绿，服务照常起，只是读出来的旧数据对不上了。</p>
+
+<p>哪些项目风险最高？存过二进制文件、跟别的语言通过 FFI 交换过结构体、写过自定义网络协议的。这些地方 int 的宽度就是协议的一部分。</p>
+
+<p>反过来，纯业务代码、只用 JSON 和数据库的项目，影响小得多。JSON 按文本存，宽度变化传不到线上。</p>
+
+<p>那是不是项目里全换成 i64 就万事大吉？也不是。</p>
+
+<p>全换 i64 会改掉所有外部接口的字节约定，等于自己制造一次协议升级。稳妥的做法是：只给跨版本、跨进程、跨语言的数据字段定宽。</p>
+
+<h2 id="升级前核对这几处">升级前核对这几处</h2>
+
+<p>升级前，按这个顺序过一遍：</p>
+
+<ol>
+  <li>搜 <code class="language-plaintext highlighter-rouge">sizeof(int)</code> 和依赖它的字节计算，确认要不要换成定宽类型。</li>
+  <li>找出落盘、网络、FFI 用到的结构体，把 int 字段改成 i32 或 i64。</li>
+  <li>搜 <code class="language-plaintext highlighter-rouge">isize</code>、<code class="language-plaintext highlighter-rouge">usize</code>、<code class="language-plaintext highlighter-rouge">byte</code>，分别换成 int/uint 和 u8。</li>
+  <li>搜 <code class="language-plaintext highlighter-rouge">import json</code>，按 json2 的迁移说明改调用。</li>
+  <li>把 <code class="language-plaintext highlighter-rouge">os.execute</code>、<code class="language-plaintext highlighter-rouge">os.system</code> 换成 <code class="language-plaintext highlighter-rouge">os.exec</code>、<code class="language-plaintext highlighter-rouge">os.system_args</code>，参数是数组。</li>
+</ol>
+
+<p>改完用 <code class="language-plaintext highlighter-rouge">v fmt -w</code> 跑一遍，它会把常见的 byte 和 json 调用自动改写。</p>
+
+<p><img src="/imgs/202612/2026-12-22-v-0-5-3-int-width-64bit-infographic-1.jpg" alt="升级 V 0.5.3 时的五处核对清单" /></p>
+
+<p>回头看这次升级：int 从 4 字节变 8 字节，是 #28293 一条改动；真正麻烦的，是它顺着结构体、数组和落盘文件，一路改掉了数据的形状。</p>
+
+<p>一句话收尾：编译能过只说明语法对，不说明字节没变。动过二进制格式的地方，拿两版各跑一遍，比看报错靠谱。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>V 0.5.3 官方发布说明：https://github.com/vlang/v/releases/tag/0.5.3</li>
+  <li>V 官方 CHANGELOG 0.5.3 段（#28293 / #28682 / #31113 / #29112 / #29141）</li>
+  <li>本地实测：v_macos_x86_64 安装包 0.5.2 与 0.5.3，sizeof、结构体布局、数组元素与落盘字节双版本对照</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="V语言" /><category term="V 0.5.3" /><category term="int位宽" /><category term="内存布局" /><category term="升级踩坑" /><summary type="html"><![CDATA[摘要：V 0.5.3 把 int 从固定 4 字节改成跟随平台宽度，64 位机器上变 8 字节。我用两版实测：结构体从 8 字节变 16 字节，落盘值 300 从 4 字节变 8 字节。编译器不吭声，数据却变了。文里给出定宽类型改法和核对清单。]]></summary></entry><entry><title type="html">Bun 1.5 升级后，断言抢跑了</title><link href="https://tangyuewei.com/posts/bun-1-5-async-assertions-no-await/" rel="alternate" type="text/html" title="Bun 1.5 升级后，断言抢跑了" /><published>2026-12-21T07:46:00+08:00</published><updated>2026-12-21T07:46:00+08:00</updated><id>https://tangyuewei.com/posts/bun-1-5-async-assertions-no-await</id><content type="html" xml:base="https://tangyuewei.com/posts/bun-1-5-async-assertions-no-await/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：升级 Bun 1.5 后，<code class="language-plaintext highlighter-rouge">.resolves</code> 断言不再等待，后续代码会抢先执行。我用 1.4 和 1.5 实测同一用例：旧版 80 毫秒通过，新版 1 毫秒失败，根因是少写一个 await。文里给出对照、修复写法和核对清单。</p>
+</blockquote>
+
+<p>把 bun 从 1.4 升到 1.5，测试套件里有个用例突然挂了。报错说数组长度是 0，可那段保存逻辑明明等了 80 毫秒才往数组里塞数据。</p>
+
+<p>更怪的是耗时。同一个用例，1.4 跑 80.60 毫秒，1.5 跑 1.29 毫秒。测试快了六十倍，结果却从通过变成失败。</p>
+
+<p>根因就一个词：<code class="language-plaintext highlighter-rouge">await</code>。</p>
+
+<h2 id="一个用例两个版本两种结果">一个用例，两个版本，两种结果</h2>
+
+<p>先看这个用例。它测的是”保存完成后应该有一行数据”：</p>
+
+<div class="language-js highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+</pre></td><td class="rouge-code"><pre><span class="k">import</span> <span class="p">{</span> <span class="nx">test</span><span class="p">,</span> <span class="nx">expect</span> <span class="p">}</span> <span class="k">from</span> <span class="dl">"</span><span class="s2">bun:test</span><span class="dl">"</span><span class="p">;</span>
+<span class="kd">const</span> <span class="nx">sleep</span> <span class="o">=</span> <span class="p">(</span><span class="nx">ms</span><span class="p">)</span> <span class="o">=&gt;</span> <span class="k">new</span> <span class="nb">Promise</span><span class="p">((</span><span class="nx">r</span><span class="p">)</span> <span class="o">=&gt;</span> <span class="nx">setTimeout</span><span class="p">(</span><span class="nx">r</span><span class="p">,</span> <span class="nx">ms</span><span class="p">));</span>
+<span class="kd">let</span> <span class="nx">users</span> <span class="o">=</span> <span class="p">[];</span>
+<span class="kd">const</span> <span class="nx">save</span> <span class="o">=</span> <span class="k">async</span> <span class="p">()</span> <span class="o">=&gt;</span> <span class="p">{</span>
+  <span class="k">await</span> <span class="nx">sleep</span><span class="p">(</span><span class="mi">80</span><span class="p">);</span> <span class="nx">users</span><span class="p">.</span><span class="nx">push</span><span class="p">(</span><span class="dl">"</span><span class="s2">u1</span><span class="dl">"</span><span class="p">);</span> <span class="k">return</span> <span class="kc">true</span><span class="p">;</span>
+<span class="p">};</span>
+
+<span class="nx">test</span><span class="p">(</span><span class="dl">"</span><span class="s2">保存后应有一行数据</span><span class="dl">"</span><span class="p">,</span> <span class="p">()</span> <span class="o">=&gt;</span> <span class="p">{</span>
+  <span class="nx">expect</span><span class="p">(</span><span class="nx">save</span><span class="p">()).</span><span class="nx">resolves</span><span class="p">.</span><span class="nx">toBe</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+  <span class="nx">expect</span><span class="p">(</span><span class="nx">users</span><span class="p">).</span><span class="nx">toHaveLength</span><span class="p">(</span><span class="mi">1</span><span class="p">);</span>
+<span class="p">});</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>注意那个 <code class="language-plaintext highlighter-rouge">.resolves.toBe(true)</code>，它后面没有 <code class="language-plaintext highlighter-rouge">await</code>。在 1.4 里这么写没事，在 1.5 里就出事。</p>
+
+<p>我把同一份文件分别丢进 <code class="language-plaintext highlighter-rouge">oven/bun:1.4.0</code> 和 <code class="language-plaintext highlighter-rouge">oven/bun:1.5.0</code> 跑，结果差得很远：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>版本</th>
+      <th>结果</th>
+      <th>耗时</th>
+      <th>users 长度</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>1.4.0</td>
+      <td>通过</td>
+      <td>80.60ms</td>
+      <td>1</td>
+    </tr>
+    <tr>
+      <td>1.5.0</td>
+      <td>失败</td>
+      <td>1.29ms</td>
+      <td>0</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>1.5 的报错是 <code class="language-plaintext highlighter-rouge">Expected length: 1, Received length: 0</code>。保存函数还没执行到 <code class="language-plaintext highlighter-rouge">push</code>，第二条断言就先跑了。</p>
+
+<p>那第一条断言失败了吗？没有。它期望 <code class="language-plaintext highlighter-rouge">true</code>，实际也返回 <code class="language-plaintext highlighter-rouge">true</code>。问题不在断言的值，在它不再等待。</p>
+
+<p><img src="/imgs/202612/2026-12-21-bun-1-5-async-assertions-no-await-diagram-1.png" alt="Bun 1.4 与 1.5 断言执行时序对照" /></p>
+
+<h2 id="断言为什么不等了">断言为什么不等了</h2>
+
+<p>官方博客写得很直接。在 <code class="language-plaintext highlighter-rouge">bun test</code> 里，<code class="language-plaintext highlighter-rouge">.resolves</code>、<code class="language-plaintext highlighter-rouge">.rejects</code>，以及 async 函数上的 <code class="language-plaintext highlighter-rouge">toThrow()</code>，以前会阻塞到 promise 落定（settled），现在它们返回 promise。不 await，后面的代码就先执行。</p>
+
+<p>这句话对应的是 issue #44833。我把它翻译成人话：以前这些断言是”等结果出来再往下走”，现在是”我排个队，你先忙”。</p>
+
+<p>为了确认”后面代码先跑”不是推测，我在断言后加了一行打印：</p>
+
+<div class="language-js highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="nx">test</span><span class="p">(</span><span class="dl">"</span><span class="s2">断言期望 true 但实际 false，不 await</span><span class="dl">"</span><span class="p">,</span> <span class="p">()</span> <span class="o">=&gt;</span> <span class="p">{</span>
+  <span class="nx">expect</span><span class="p">(</span><span class="nx">loadUser</span><span class="p">()).</span><span class="nx">resolves</span><span class="p">.</span><span class="nx">toBe</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+  <span class="nx">marker</span> <span class="o">=</span> <span class="dl">"</span><span class="s2">after</span><span class="dl">"</span><span class="p">;</span>
+  <span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="dl">"</span><span class="s2">MARKER =</span><span class="dl">"</span><span class="p">,</span> <span class="nx">marker</span><span class="p">);</span>
+<span class="p">});</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>1.4 的输出里没有 <code class="language-plaintext highlighter-rouge">MARKER</code>。断言阻塞，抛错，后面的代码没机会执行。</p>
+
+<p>1.5 的输出里打印出了 <code class="language-plaintext highlighter-rouge">MARKER = after</code>。断言还在排队，后续代码已经跑完了。</p>
+
+<p>那有人会问：断言失败的话，测试至少还能报错吧？我测了。让函数 reject，再用 <code class="language-plaintext highlighter-rouge">.resolves</code> 断言，两个版本都报 fail，错误内容一样。失败没被吞掉，只是报得更晚。</p>
+
+<p>真正危险的是另一类：断言本身通过，但它后面的状态检查抢跑。这时候测试会给你一个看似合理的失败，或者在某些时序下给你一个通过。你盯着那句报错查半天，根因却在两行之外少写的 <code class="language-plaintext highlighter-rouge">await</code>。</p>
+
+<h2 id="怎么改">怎么改</h2>
+
+<p>改法很朴素：测试函数加 <code class="language-plaintext highlighter-rouge">async</code>，断言前加 <code class="language-plaintext highlighter-rouge">await</code>。</p>
+
+<div class="language-js highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre><span class="nx">test</span><span class="p">(</span><span class="dl">"</span><span class="s2">保存后应有一行数据（加 await）</span><span class="dl">"</span><span class="p">,</span> <span class="k">async</span> <span class="p">()</span> <span class="o">=&gt;</span> <span class="p">{</span>
+  <span class="k">await</span> <span class="nx">expect</span><span class="p">(</span><span class="nx">save</span><span class="p">()).</span><span class="nx">resolves</span><span class="p">.</span><span class="nx">toBe</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+  <span class="nx">expect</span><span class="p">(</span><span class="nx">users</span><span class="p">).</span><span class="nx">toHaveLength</span><span class="p">(</span><span class="mi">1</span><span class="p">);</span>
+<span class="p">});</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我在 1.5 里重跑，用例通过，耗时回到 80.63 毫秒。跟 1.4 的 80.60 毫秒几乎一致——等待的时间又回来了。</p>
+
+<p>这也给了你一个判断标准：如果升级后某些测试突然快了一个数量级，先别高兴，去看断言有没有 await。快出来的那点时间，多半是断言没等。</p>
+
+<h2 id="升级前核对这三类">升级前核对这三类</h2>
+
+<p>受影响的断言是明确的三个：<code class="language-plaintext highlighter-rouge">.resolves</code>、<code class="language-plaintext highlighter-rouge">.rejects</code>，以及 async 函数上的 <code class="language-plaintext highlighter-rouge">toThrow()</code>。普通断言像 <code class="language-plaintext highlighter-rouge">expect(x).toBe(y)</code> 不受影响，它本来就是同步的。</p>
+
+<p>需要改的典型长这样：</p>
+
+<div class="language-js highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre><span class="nx">expect</span><span class="p">(</span><span class="nx">fetchUser</span><span class="p">()).</span><span class="nx">resolves</span><span class="p">.</span><span class="nx">toEqual</span><span class="p">(</span><span class="nx">user</span><span class="p">);</span>
+<span class="k">await</span> <span class="nx">expect</span><span class="p">(</span><span class="nx">saveOrder</span><span class="p">()).</span><span class="nx">resolves</span><span class="p">.</span><span class="nx">toBe</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>第一行要补 <code class="language-plaintext highlighter-rouge">await</code>，第二行已经补过。你在项目里搜一遍 <code class="language-plaintext highlighter-rouge">.resolves</code>、<code class="language-plaintext highlighter-rouge">.rejects</code> 和 async 上的 <code class="language-plaintext highlighter-rouge">toThrow()</code>，逐个确认有没有漏。</p>
+
+<p>还有一处值得记。Bun 1.5 同时改了 <code class="language-plaintext highlighter-rouge">vitest</code> 这个别名的行为：从 <code class="language-plaintext highlighter-rouge">vitest</code> 导入的测试，第一个参数现在是 context 而不是 <code class="language-plaintext highlighter-rouge">done</code>，mock 也会在每个测试前清空。旧测试若依赖这些，先显式从 <code class="language-plaintext highlighter-rouge">bun:test</code> 导入，把行为固定下来。</p>
+
+<p><img src="/imgs/202612/2026-12-21-bun-1-5-async-assertions-no-await-infographic-1.jpg" alt="升级 Bun 1.5 时三类异步断言的核对清单" /></p>
+
+<p>把这三件事记住就够了：断言不再阻塞，后续代码会抢跑，补一个 <code class="language-plaintext highlighter-rouge">await</code> 就回到原来的时序。升级本身没问题，问题在于你以为它还在等。</p>
+
+<p>一句话收尾：测试变快不一定是优化，也可能是它不干活了。核对那三类断言，比盯着报错有用。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>Bun 1.5 官方发布说明：https://bun.sh/blog/bun-v1.5（”Async assertions need await”一节）</li>
+  <li>Bun issue #44833：bun test 异步断言行为变更</li>
+  <li>本地实测：Docker 镜像 <code class="language-plaintext highlighter-rouge">oven/bun:1.4.0</code> 与 <code class="language-plaintext highlighter-rouge">oven/bun:1.5.0</code>，同一组用例双版本对照</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="Bun" /><category term="bun test" /><category term="异步断言" /><category term="升级踩坑" /><category term="测试" /><summary type="html"><![CDATA[摘要：升级 Bun 1.5 后，.resolves 断言不再等待，后续代码会抢先执行。我用 1.4 和 1.5 实测同一用例：旧版 80 毫秒通过，新版 1 毫秒失败，根因是少写一个 await。文里给出对照、修复写法和核对清单。]]></summary></entry><entry><title type="html">dprint 升级后，缓存文件不见了</title><link href="https://tangyuewei.com/posts/dprint-0-67-incremental-cache-moved/" rel="alternate" type="text/html" title="dprint 升级后，缓存文件不见了" /><published>2026-12-20T07:25:42+08:00</published><updated>2026-12-20T07:25:42+08:00</updated><id>https://tangyuewei.com/posts/dprint-0-67-incremental-cache-moved</id><content type="html" xml:base="https://tangyuewei.com/posts/dprint-0-67-incremental-cache-moved/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：升级 dprint 到 0.66 后，增量缓存从家目录搬进 node_modules，格式从 JSON 换成二进制。我用 0.64.3 和 0.67.1 实测，给出缓存落点、切回旧位置的开关，以及升级前要核对的三处配置。</p>
+</blockquote>
+
+<p>升级 dprint 到 0.66 之后，<code class="language-plaintext highlighter-rouge">dprint check</code> 明显快了。可如果你写过脚本读它的增量缓存，从那天起脚本会突然找不到文件。缓存没被删，只是搬了家，还换了格式。</p>
+
+<p>我拿 0.64.3 和 0.67.1 各跑了一遍，把落点和格式都对照出来。结论先给你：缓存从家目录挪进项目的 <code class="language-plaintext highlighter-rouge">node_modules/.cache/dprint</code>，一个环境变量能切回旧位置。</p>
+
+<p>那这事跟你有什么关系？只要你的 CI 清缓存、写过格式化脚本，或者升级后发现第一次格式化特别慢，就绕不开它。</p>
+
+<h2 id="缓存到底搬去了哪">缓存到底搬去了哪</h2>
+
+<p>旧版把缓存放在用户目录。macOS 上我实测 0.64.3 写到这里：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>~/Library/Caches/dprint/cache/incremental/10253046827921835124
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>文件名是一串纯数字。打开来是 JSON，能直接读懂：</p>
+
+<div class="language-json highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre><span class="p">{</span><span class="nl">"pluginsHash"</span><span class="p">:</span><span class="mi">5645892668854812786</span><span class="p">,</span><span class="nl">"fileHashes"</span><span class="p">:[</span><span class="mi">4527661657671844368</span><span class="p">]}</span><span class="w">
+</span></pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>新版换了地方。0.67.1 在项目里建出 <code class="language-plaintext highlighter-rouge">node_modules</code> 后，缓存落在：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>node_modules/.cache/dprint/incremental-17241709254077376921-v2-stats
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>那串数字是什么？它是配置目录相对于 <code class="language-plaintext highlighter-rouge">node_modules</code> 的路径哈希。官方这么设计，是为了让 monorepo 里每份配置各存一份，目录搬到别的机器上名字也不变。</p>
+
+<p>那如果项目里根本没有 <code class="language-plaintext highlighter-rouge">node_modules</code>？我删掉那个目录又跑一次，dprint 没报错，悄悄退回旧位置。同一套配置，两个项目可能落在两个地方，这是最容易踩的。</p>
+
+<p><img src="/imgs/202612/2026-12-20-dprint-0-67-incremental-cache-moved-diagram-1.png" alt="dprint 两个版本的缓存落点对照" /></p>
+
+<h2 id="格式为什么从-json-变成二进制">格式为什么从 JSON 变成二进制</h2>
+
+<p>新版那个文件只有 32 字节，用 xxd 打开是一堆字节，不再是 JSON。</p>
+
+<p>为什么要改？官方在 PR #1473 里给了理由：二进制更小、读得更快，还避开 JSON 的一个隐患——哈希值超过 2^53 时，JS 工具读会丢精度。</p>
+
+<p>同一份数据要得到同样的字节，所以文件哈希先排过序；格式版本号写进文件名，不同版本互不误读；长度不对的文件记一条告警，当成没缓存。</p>
+
+<p>那格式版本为什么要写进文件名？因为 <code class="language-plaintext highlighter-rouge">-v2-stats</code> 里的 v2 就是格式号。官方 PR 写的是 <code class="language-plaintext highlighter-rouge">-v1</code>，我实测 0.67.1 已经到了 v2。代价是升级后旧缓存一律不读，每个项目都会全量格式化一次。</p>
+
+<p>旧的 JSON 文件不会自动消失，官方留到 <code class="language-plaintext highlighter-rouge">dprint clear-cache</code> 才清。所以你会在家目录同时看到老 JSON 和新二进制，别以为升级失败了。</p>
+
+<h2 id="一个开关切回旧位置">一个开关切回旧位置</h2>
+
+<p>如果你的 CI 把 <code class="language-plaintext highlighter-rouge">node_modules</code> 整个忽略，或者清理脚本只认家目录那个路径，缓存搬家会让增量效果失效。</p>
+
+<p>不想跟着搬，设这个环境变量：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre><span class="nv">DPRINT_NODE_MODULES_CACHE</span><span class="o">=</span>0 dprint <span class="nb">fmt</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我实测设了之后，缓存重新写回家目录，文件名变成 <code class="language-plaintext highlighter-rouge">17034691391840528889-v2-stats</code>。</p>
+
+<p>那设了之后格式会变回 JSON 吗？不会。这个开关只管位置，不管格式。</p>
+
+<h2 id="升级前核对这三件事">升级前核对这三件事</h2>
+
+<p>缓存变化只是 0.66 的一部分。同一版还动了几个会影响现有配置的地方。</p>
+
+<p><code class="language-plaintext highlighter-rouge">editor.trustedDomains</code> 改名成 <code class="language-plaintext highlighter-rouge">editor.autoDownloadDomains</code>。旧名字还能用，但两种名字的匹配规则都变了：以前写 <code class="language-plaintext highlighter-rouge">example.com</code> 会连子域一起匹配，现在只匹配精确主机，子域得写成 <code class="language-plaintext highlighter-rouge">*.example.com</code>。</p>
+
+<p>还有别的坑吗？有。0.65 起，没显式写 <code class="language-plaintext highlighter-rouge">includes</code> 时，光靠插件 association 派生的路径不再覆盖 <code class="language-plaintext highlighter-rouge">.gitignore</code>。你原本指望被忽略的 <code class="language-plaintext highlighter-rouge">.env</code> 也格式化，升级后它可能就不动了。</p>
+
+<p><code class="language-plaintext highlighter-rouge">dprint upgrade</code> 也改成从 npm 下载，并且只装带 provenance 的版本。内网走私有 registry 的，提前确认这个源能不能通。</p>
+
+<p>升级的收益也实打实。官方 0.66 的性能表里，macOS 热缓存格式化 5000 个文件从 66ms 降到 18ms，Windows 从 69ms 到 33ms。这些是官方中位数据，不是我测的。</p>
+
+<p><img src="/imgs/202612/2026-12-20-dprint-0-67-incremental-cache-moved-infographic-1.jpg" alt="升级 dprint 前的三处核对" /></p>
+
+<h2 id="总结">总结</h2>
+
+<p>缓存搬家本身不复杂，麻烦在它静默发生：check 照常通过，只是文件换了地方、换了格式。</p>
+
+<p>如果你从没写过读缓存的脚本，这次变更对你几乎无感，唯一要留意的是升级后第一次全量格式化。</p>
+
+<p>记住三条就够。缓存默认进 <code class="language-plaintext highlighter-rouge">node_modules/.cache/dprint</code>，没有 <code class="language-plaintext highlighter-rouge">node_modules</code> 就退回家目录；格式是二进制，版本写在文件名里；想留在旧位置，设 <code class="language-plaintext highlighter-rouge">DPRINT_NODE_MODULES_CACHE=0</code>。</p>
+
+<p>升级完先跑一次 <code class="language-plaintext highlighter-rouge">dprint check</code>，看有没有平时被忽略的文件跳出来。有，就说明那几条 breaking change 碰到了你。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li>https://github.com/dprint/dprint/releases/tag/0.66.0</li>
+  <li>https://github.com/dprint/dprint/pull/1473</li>
+  <li>https://github.com/dprint/dprint/pull/1393</li>
+  <li>https://dprint.dev/cli/</li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="dprint" /><category term="增量缓存" /><category term="工具链" /><category term="升级踩坑" /><summary type="html"><![CDATA[摘要：升级 dprint 到 0.66 后，增量缓存从家目录搬进 node_modules，格式从 JSON 换成二进制。我用 0.64.3 和 0.67.1 实测，给出缓存落点、切回旧位置的开关，以及升级前要核对的三处配置。]]></summary></entry><entry><title type="html">JDK 28：== 变了，锁直接报错</title><link href="https://tangyuewei.com/posts/jdk28-value-objects-identity/" rel="alternate" type="text/html" title="JDK 28：== 变了，锁直接报错" /><published>2026-12-19T08:49:00+08:00</published><updated>2026-12-19T08:49:00+08:00</updated><id>https://tangyuewei.com/posts/jdk28-value-objects-identity</id><content type="html" xml:base="https://tangyuewei.com/posts/jdk28-value-objects-identity/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：打开预览开关，两个 Integer 用 == 比会相等，给 LocalDate 加锁直接抛异常。在 JDK 28 EA build 29 上逐条复现，给出无预览对照、两种失败方式和三条现在能做的自查。</p>
+</blockquote>
+
+<p>你代码里大概率写过这种锁：拿一个日期、一个订单号当锁对象，synchronized 一把锁下去，觉得挺自然。</p>
+
+<p>把这份代码拿到 JDK 28 的预览模式编译，编译器会直接给你一行 error，说这里要的是 identity class，你给的却是一个值类。</p>
+
+<p>不是警告，是编译不过。这件事值得提前看一眼。</p>
+
+<h2 id="先把三个误解拆掉">先把三个误解拆掉</h2>
+
+<p>第一，这不是「JDK 28 改了语法，老代码全废了」。不开预览，老行为原样保留，最多多几条警告。</p>
+
+<p>第二，这不是「== 终于变正确了」。JEP 401 写得很克制：== 比较值对象的字段值，但两个 equals 相等的对象未必 ==。它从没打算替代 equals。</p>
+
+<p>第三，也不是「只有自己写了 value 类才会碰到」。真正先撞上的，是 JDK 自带的三十个类——装箱类型、Optional 全家、java.time 全家——在你打开预览的那一刻，集体变成了值类。</p>
+
+<p>三个 JDK 自带的类说变就变，凭什么？我在 JDK 28 EA build 29（28-ea+29-2360）上跑了一组对照，把行为摊开看。</p>
+
+<p><img src="/imgs/202612/2026-12-19-jdk28-value-objects-identity-diagram-1.png" alt="无预览与开预览的行为对照" /></p>
+
+<h2 id="同一段代码两种结果">同一段代码，两种结果</h2>
+
+<p>我把三个最常见的「身份习惯」放一起：用 == 比两个装箱整数、用 LocalDate 加锁、把 LocalDate 塞进 WeakHashMap 当键。同一份源码编译两遍，一遍开预览，一遍不开。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>行为</th>
+      <th>不开预览</th>
+      <th>开预览</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Integer 1000 == 1000</td>
+      <td>false</td>
+      <td>true</td>
+    </tr>
+    <tr>
+      <td>synchronized(Object day)</td>
+      <td>加锁成功</td>
+      <td>抛 IdentityException</td>
+    </tr>
+    <tr>
+      <td>WeakHashMap.put(LocalDate)</td>
+      <td>成功（有警告）</td>
+      <td>抛 IdentityException</td>
+    </tr>
+    <tr>
+      <td>LocalDate a == b（同值）</td>
+      <td>false</td>
+      <td>true</td>
+    </tr>
+    <tr>
+      <td>Objects.hasIdentity(LocalDate)</td>
+      <td>—</td>
+      <td>false</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>先说 ==。不开预览时，1000 == 1000 是 false，因为 Integer 只缓存 -128 到 127，两个 1000 是两个对象。开了预览，它变成 true——JVM 按字段值比，不再按地址比。</p>
+
+<p>equals 前后都是 true，没变。变的只有 ==。</p>
+
+<p>这里有个坑：== 和 equals 从此更容易混。你自己写的值类里，两个对象字段值不同但 equals 认为可互换，== 照样是 false。所以别把 == 当成 equals 的快版。</p>
+
+<p>那把日期当锁呢？这是最容易翻车的地方。</p>
+
+<h2 id="锁会失效而且分两种死法">锁会失效，而且分两种死法</h2>
+
+<p>直接写 synchronized(localDate)，编译期就拦下了：</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="nc">LocalDate</span> <span class="n">d</span> <span class="o">=</span> <span class="nc">LocalDate</span><span class="o">.</span><span class="na">parse</span><span class="o">(</span><span class="s">"2027-03-09"</span><span class="o">);</span>
+<span class="kd">synchronized</span> <span class="o">(</span><span class="n">d</span><span class="o">)</span> <span class="o">{</span> <span class="o">...</span> <span class="o">}</span>
+<span class="c1">// error: unexpected type</span>
+<span class="c1">//   required: identity class</span>
+<span class="c1">//   found:    LocalDate</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>但把日期先塞进一个 Object 变量，编译器看不出它是值类，就放你过去。运行时才炸：</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre><span class="nc">Object</span> <span class="n">day</span> <span class="o">=</span> <span class="nc">LocalDate</span><span class="o">.</span><span class="na">parse</span><span class="o">(</span><span class="s">"2027-03-09"</span><span class="o">);</span>
+<span class="kd">synchronized</span> <span class="o">(</span><span class="n">day</span><span class="o">)</span> <span class="o">{</span> <span class="o">...</span> <span class="o">}</span>
+<span class="c1">// IdentityException: Cannot synchronize on an instance of</span>
+<span class="c1">// value class java.time.LocalDate</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>为什么非要禁掉？因为你原来那把锁本来就没锁住。</p>
+
+<p>LocalDate.parse 两次得到的两个日期，equals 相等，却是两个不同对象。线程 A 锁第一个，线程 B 锁第二个，两个锁互不干涉，同一天的两笔预订就这么并发进去了。值类把身份拿掉后，这种「以为锁住了其实没锁」的写法再也藏不住，直接摊开成异常。</p>
+
+<p>WeakHashMap 是同一个逻辑。它靠键对象的生死决定条目去留，值对象没有独立生死，于是 put 也抛 IdentityException。</p>
+
+<p><img src="/imgs/202612/2026-12-19-jdk28-value-objects-identity-infographic-1.jpg" alt="值对象取消身份后，三条依赖身份的代码路径如何失败" /></p>
+
+<p>顺带记一个实测细节：预览下调用 System.identityHashCode(localDate)，它没有抛异常，正常返回了一个数。JEP 把通过 identityHashCode 泄露值对象数据列为要留意的风险，但当前 EA 里这个调用还能跑通。别想当然以为所有身份操作都统一报错。</p>
+
+<h2 id="谁现在就该动手">谁现在就该动手</h2>
+
+<p>看到这里你可能会问：我又不做预览发布，这事跟我有关系吗？</p>
+
+<p>分两种情况。</p>
+
+<p>只写业务代码、生产不开预览，短期确实没事。但值得现在就把 == 比装箱数和日期、synchronized 一个传进来的值这类写法搜一遍。它们本来就是隐患，预览只是把它们照出来。</p>
+
+<p>如果你是库或框架作者，事情急一点。你的用户可能自己打开预览，传进来的 Integer、LocalDate 在你内部失去了身份。</p>
+
+<p>JavaFX 团队今年八月就踩过：他们自己没用值对象，但给应用传进来的对象建弱引用，预览一开测试就红。Brian Goetz 的回应是，给值建弱引用至少有几种说得通的含义，目前没一种明显正确，所以干脆直接失败。</p>
+
+<p>还有一句得说清楚：性能不是这次的卖点。有人把解析库里的 record 改成值类，跑下来从 6.4 秒变成 7.2 秒，反而慢了。JEP 负责人 Dan Smith 的原话是，值对象的性能「不会在所有场景下都严格更好」。别冲着更快去改。</p>
+
+<h2 id="三条现在就能做的自查">三条现在就能做的自查</h2>
+
+<p>回到开头那把日期锁。你有三个动作可以马上做。</p>
+
+<p>第一，装箱数和日期的比较一律用 equals。== 在预览下按值比，看着更顺手，但它和 equals 的语义差别还在，混用迟早出事。</p>
+
+<p>第二，永远别锁一个不是你专门为锁创建的对象。要锁就用私有的 final Object，或者每个键配一把自己的锁，别拿业务值当锁。</p>
+
+<p>第三，别拿装箱数或 java.time 类型当 WeakHashMap 的键。要缓存就用带容量上限或过期时间的普通 Map。</p>
+
+<p>值得补一句：值对象离生产还远。它是预览特性，目标 JDK 28 要等到 2027 年 3 月才正式发布，EA 构建里随时可能改。真正值得现在做的，是借这次机会把代码里那些「靠对象身份占位」的写法找出来——它们今天就是 bug，只是安静一点。</p>
+
+<p>值对象正式落地前，你手头最该做的是哪件？工具链不会等你。先把 synchronized 后面的变量看一眼，比什么都实在。</p>
+
+<hr />
+
+<h2 id="参考资料">参考资料</h2>
+<ol>
+  <li>JEP 401: Value Objects (Preview)：https://openjdk.org/jeps/401</li>
+  <li>JDK 28 Early-Access Builds（build 29，2026-12-17）：https://jdk.java.net/28/</li>
+  <li>JDK 28 Release Notes：https://jdk.java.net/28/release-notes</li>
+  <li>Java 28 Features: JDK 28 Freezes 12 JEPs，Dmitry Protsenko：https://protsenko.dev/java-28-features</li>
+  <li>JDK 28 Value Classes Heads-up，OpenJDK Quality Outreach：https://inside.java/2026/12/08/quality-heads-up/</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="工程实践" /><category term="JDK28" /><category term="ValueObjects" /><category term="JEP401" /><category term="值对象" /><category term="Java" /><summary type="html"><![CDATA[摘要：打开预览开关，两个 Integer 用 == 比会相等，给 LocalDate 加锁直接抛异常。在 JDK 28 EA build 29 上逐条复现，给出无预览对照、两种失败方式和三条现在能做的自查。]]></summary></entry><entry><title type="html">Go 1.27 上传文件，临时文件删不掉</title><link href="https://tangyuewei.com/posts/go-1-27-multipart-tempfile-leak/" rel="alternate" type="text/html" title="Go 1.27 上传文件，临时文件删不掉" /><published>2026-12-18T10:41:00+08:00</published><updated>2026-12-18T10:41:00+08:00</updated><id>https://tangyuewei.com/posts/go-1-27-multipart-tempfile-leak</id><content type="html" xml:base="https://tangyuewei.com/posts/go-1-27-multipart-tempfile-leak/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：升级到 Go 1.27 后，一次 HTTP/2 大文件上传就会在磁盘留下临时文件，再也不删。内存盘上的容器会被它一点点吃到 OOM。这篇用最小复现定位根因，给出双版本对照数据和一行现在就能加的规避代码。</p>
+</blockquote>
+
+<p>你把一个老服务从 Go 1.26 升到 1.27，代码一行没改。跑了两周，容器内存一天涨一点，最后被 OOM killer 干掉。日志里没有 panic，GC 也正常。翻遍监控，才在临时目录里发现一堆 <code class="language-plaintext highlighter-rouge">multipart-*</code> 文件。每次上传大文件留下一个，从来不消失。</p>
+
+<p>这就是 Go 1.27 的一个回归：HTTP/2 请求里的 multipart 临时文件，处理完不会删。这篇文章给你三样东西：一个 20 行的最小复现、一份双版本对照数据，还有一段现在就能加的规避代码。</p>
+
+<h2 id="同一个上传换个协议就两个结果">同一个上传，换个协议就两个结果</h2>
+
+<p>我把 handler 写成最常见的方式：<code class="language-plaintext highlighter-rouge">r.ParseMultipartForm(32 &lt;&lt; 10)</code>，上传一个 512KB 的文件。文件超过 32KB 内存阈值，Go 会把超出部分写到临时文件。请求处理完，数一下临时目录里还剩几个 <code class="language-plaintext highlighter-rouge">multipart-*</code>。</p>
+
+<p>在 Go 1.27.5 上，结果是这样：HTTP/1.1 请求处理完，剩 0 个；HTTP/2 请求处理完，剩 1 个。同一个 handler、同一份请求体，只换了协议，结果就分叉了。</p>
+
+<p>你可能会想，临时文件不是请求结束就该没了吗？标准库里确实有清理逻辑，<code class="language-plaintext highlighter-rouge">serverConn.runHandler</code> 会在请求结束时调用 <code class="language-plaintext highlighter-rouge">RemoveAll</code>。问题是，它看的对象不对。</p>
+
+<p>那会不会是我这台机器的环境问题？同样的 HTTP/2 请求，在 Go 1.26.12 上剩 0 个。不是环境，是升级带出来的回归。</p>
+
+<p><img src="/imgs/202612/2026-12-18-go-1-27-multipart-tempfile-leak-diagram-1.png" alt="HTTP/1.1 与 HTTP/2 请求对象传递路径对照" /></p>
+
+<h2 id="那个文件到底去哪了">那个文件到底去哪了</h2>
+
+<p>官方 issue #83911 把根因写得清楚。HTTP/2 走的是 <code class="language-plaintext highlighter-rouge">http2Handler.ServeHTTP</code>，它在调用你的 handler 之前，会新建一个 <code class="language-plaintext highlighter-rouge">*http.Request</code>，把原请求的部分字段拷过去。</p>
+
+<p>关键就在这一步：它拷贝 <code class="language-plaintext highlighter-rouge">MultipartForm</code> 的时候，这个字段还是 nil。你的 handler 调 <code class="language-plaintext highlighter-rouge">ParseMultipartForm</code>，把解析结果写到了那个新建的 Request 上——不是它拷贝时用的那个 <code class="language-plaintext highlighter-rouge">ServerRequest</code>。</p>
+
+<p>请求结束，<code class="language-plaintext highlighter-rouge">runHandler</code> 检查的是 <code class="language-plaintext highlighter-rouge">ServerRequest.MultipartForm</code>。它始终是 nil，<code class="language-plaintext highlighter-rouge">RemoveAll</code> 就永远不会被调用。临时文件就留在磁盘上了。</p>
+
+<p>HTTP/1.1 没这个毛病：它从头到尾传的是同一个 <code class="language-plaintext highlighter-rouge">*Request</code>，handler 和 cleanup 看到的是同一个对象，字段写得进去，也读得回来。</p>
+
+<p>那是不是你的代码写错了？不是。handler 里老老实实调了 <code class="language-plaintext highlighter-rouge">ParseMultipartForm</code>，写法完全标准。是标准库自己把请求对象换了一次，却没把结果同步回去。</p>
+
+<h2 id="哪些版本在漏修了没有">哪些版本在漏，修了没有</h2>
+
+<p>issue 作者把 1.27.0 到 1.27.5 全测了一遍，每个版本都漏；1.26 和开发分支正常。我的实测和这个口径一致：1.27.5 漏，1.26.12 不漏。</p>
+
+<p>这里有个生产上最危险的细节。issue 作者就是在容器平台发现的：临时目录挂的是内存盘，大文件上传一次涨一块，涨到容器被 OOM kill，才顺着查到这些临时文件。</p>
+
+<p>那它到底能吃掉多少内存？这取决于你的部署方式。临时目录在普通磁盘上，是磁盘被慢慢占满；挂在内存盘上，是直接吃容器内存限额，症状来得又快又突然。</p>
+
+<p>官方修了吗？修了，但在 master 上。CL 812820 把 HTTP/1.1 和 HTTP/2 的 multipart 清理逻辑合并了，还重新打开了 HTTP/2 的 <code class="language-plaintext highlighter-rouge">TestParseFormCleanup</code> 测试。这个 CL 没有进 <code class="language-plaintext highlighter-rouge">release-branch.go1.27</code>。</p>
+
+<p>截至今天，Go 发布页上 1.27 系列的最新版还是 12 月 8 日的 1.27.5，1.27.6 尚未发布。眼下能装到的版本，都还在漏。</p>
+
+<h2 id="现在能做的三件事">现在能做的三件事</h2>
+
+<p>最稳的一招，是在 handler 里自己收尾。我在 1.27.5 上验证过，加上这几行，HTTP/2 请求的临时文件残留从 1 变成 0：</p>
+
+<div class="language-go highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+</pre></td><td class="rouge-code"><pre><span class="k">if</span> <span class="n">err</span> <span class="o">:=</span> <span class="n">r</span><span class="o">.</span><span class="n">ParseMultipartForm</span><span class="p">(</span><span class="m">32</span> <span class="o">&lt;&lt;</span> <span class="m">10</span><span class="p">);</span> <span class="n">err</span> <span class="o">!=</span> <span class="no">nil</span> <span class="p">{</span>
+    <span class="n">http</span><span class="o">.</span><span class="n">Error</span><span class="p">(</span><span class="n">w</span><span class="p">,</span> <span class="n">err</span><span class="o">.</span><span class="n">Error</span><span class="p">(),</span> <span class="m">400</span><span class="p">)</span>
+    <span class="k">return</span>
+<span class="p">}</span>
+<span class="k">if</span> <span class="n">r</span><span class="o">.</span><span class="n">MultipartForm</span> <span class="o">!=</span> <span class="no">nil</span> <span class="p">{</span>
+    <span class="n">r</span><span class="o">.</span><span class="n">MultipartForm</span><span class="o">.</span><span class="n">RemoveAll</span><span class="p">()</span>
+<span class="p">}</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>这段代码的代价很小：<code class="language-plaintext highlighter-rouge">RemoveAll</code> 放在你用完表单之后，不会提前删掉还在读的文件。别在解析完立刻调，那时候业务逻辑可能还要读文件。</p>
+
+<p>暂时不想改代码，还有两个选择。一是等 1.27.6，但它在 issue 的 milestone 里，什么时候发没人保证。二是让上传请求走 HTTP/1.1，绕开出问题的 HTTP/2 adapter，代价是丢掉 HTTP/2 的多路复用。</p>
+
+<p><img src="/imgs/202612/2026-12-18-go-1-27-multipart-tempfile-leak-infographic-1.jpg" alt="改代码、换版本、等发版：三种应对办法" /></p>
+
+<p>三招怎么选？改 handler 最可控，几行代码，不依赖发布时间表；等业务能停的时候，再升到带修复的版本。靠降级协议绕开能应急，但别当成长期方案。</p>
+
+<h2 id="收尾">收尾</h2>
+
+<p>把这次排查收成三句话。</p>
+
+<p>第一，Go 1.27.0 到 1.27.5 的 HTTP/2 上传会留下 multipart 临时文件，HTTP/1.1 不受影响。</p>
+
+<p>第二，根因是 adapter 新建了 Request，清理逻辑检查的是旧对象，<code class="language-plaintext highlighter-rouge">RemoveAll</code> 从没被调用。</p>
+
+<p>第三，修复已经进了开发分支，还没发版；现在能用的是在 handler 里手动 <code class="language-plaintext highlighter-rouge">RemoveAll</code>。</p>
+
+<p>开头那个被 OOM 干掉的容器，问题不在你的上传代码，也不在 Kubernetes 的内存限制。它在标准库换 Request 时丢掉的那次同步。升级前花十分钟跑一遍最小复现，比事后翻内存 dump 省事得多。</p>
+
+<h3 id="参考资料">参考资料</h3>
+
+<ul>
+  <li><a href="https://go.dev/issue/83911">Go issue #83911：HTTP/2 请求的 multipart 临时文件未被删除</a></li>
+  <li><a href="https://go.dev/cl/812820">CL 812820：统一各 HTTP 版本的 multipart 临时文件清理</a></li>
+  <li><a href="https://go.dev/doc/devel/release#go1.275">Go 1.27.5 发布说明</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="后端" /><category term="工程实践" /><category term="Go1.27" /><category term="HTTP/2" /><category term="multipart" /><category term="临时文件" /><category term="升级踩坑" /><summary type="html"><![CDATA[摘要：升级到 Go 1.27 后，一次 HTTP/2 大文件上传就会在磁盘留下临时文件，再也不删。内存盘上的容器会被它一点点吃到 OOM。这篇用最小复现定位根因，给出双版本对照数据和一行现在就能加的规避代码。]]></summary></entry><entry><title type="html">Redis 8.12 慢日志多了一列 CPU 时间</title><link href="https://tangyuewei.com/posts/redis-8-12-slowlog-cpu-time/" rel="alternate" type="text/html" title="Redis 8.12 慢日志多了一列 CPU 时间" /><published>2026-12-17T09:50:03+08:00</published><updated>2026-12-17T09:50:03+08:00</updated><id>https://tangyuewei.com/posts/redis-8-12-slowlog-cpu-time</id><content type="html" xml:base="https://tangyuewei.com/posts/redis-8-12-slowlog-cpu-time/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Redis 8.12 给 SLOWLOG 加了第 8 个字段：一条慢命令到底用了多少 CPU。本地实测能分开命令自己慢和线程被饿着，代价是老脚本按固定长度解包会读错列，升级前先看解析。</p>
+</blockquote>
+
+<p>慢查询日志里躺着一条命令，耗时 33 毫秒。你盯着它看了半天，还是不知道该怪谁：是这条命令写得差，还是那一刻主线程被别的进程抢走了 CPU？</p>
+
+<p>以前只能猜。8.12 给 SLOWLOG GET 加了一个字段，专门回答这个问题。我把两个版本跑在本地，顺手把这个字段的边界也试了一遍。</p>
+
+<h2 id="一条慢命令判不出是谁的责任">一条慢命令，判不出是谁的责任</h2>
+
+<p>SLOWLOG 一直只记墙钟时间。一条命令从进到出花了多久，它记得清清楚楚；这段时间里线程有没有真在跑，它一个字不说。</p>
+
+<p>于是有了那个老问题。你看到一条 30 毫秒的 EVAL，第一反应是去改 Lua 脚本。可如果真相是隔壁进程把 CPU 占满了、Redis 主线程一直排在队尾等调度，你怎么优化脚本都不会变快。</p>
+
+<p>反过来也一样。线程确实在这 30 毫秒里算得飞起，你却怀疑宿主机抖动，白白换了台机器。</p>
+
+<p>一个数字扛了两个含义：命令执行了多久，和系统把 CPU 分给它的等待有多久。这两件事混在一个 duration 里，谁也拆不开。</p>
+
+<p>那 8.12 是怎么拆开的？</p>
+
+<h2 id="第-8-字段装的是什么">第 8 字段装的是什么</h2>
+
+<p>Redis 8.12 在 SLOWLOG GET 每条记录的末尾加了第 8 个字段，记作这条命令的 CPU 时间，单位微秒。</p>
+
+<p>这个数字能直接当成 CPU 用量吗？不能。它是个上界：<code class="language-plaintext highlighter-rouge">min(duration, CPU used in the command's window)</code>。Redis 说的是这条命令最多用了这么多 CPU，不会说正好用了这么多。</p>
+
+<p>我在本地起了 8.12.2 和 7.4.9 两个容器，同一条 EVAL 各跑一遍。8.12 的输出比 7.4 多了两行，一行是原始参数总数，一行就是 CPU 时间。</p>
+
+<p>那次实测里，EVAL 的 duration 是 33015 微秒，CPU 字段是 32964。两者差 51 微秒，说明这 33 毫秒里线程几乎一直在算，没被打断。</p>
+
+<p><img src="/imgs/202612/2026-12-17-redis-8-12-slowlog-cpu-time-diagram-1.png" alt="SLOWLOG 字段结构与 CPU 时间计算" /></p>
+
+<p>这个字段最有用的地方，是能反过来读。当 CPU 字段远小于 duration，你就有了一个明确信号：命令大部分时间没在 CPU 上，该去看宿主机负载和上下文切换了。</p>
+
+<h2 id="为什么只在慢命令上采样">为什么只在慢命令上采样</h2>
+
+<p>看到这里你大概会问：既然要统计 CPU 时间，为什么不给每条命令都记一次？</p>
+
+<p>因为太贵。官方 PR 里给过一个数：每条命令都采样，约增加 0.3 微秒开销，流水线场景吞吐掉三成。对 Redis 这个量级的组件，这笔代价不能接受。</p>
+
+<p>8.12 的做法分两级。事件循环每次唤醒时采一次，记下时钟和线程 CPU 时间，当作检查点。每条命令开始时只复制这个检查点，不做系统调用，几乎免费。</p>
+
+<p>只有当一条命令进了慢日志、且耗时至少 10 毫秒，Redis 才为它再采一次。用这次结果减去检查点，就得到这条命令窗口里的 CPU 用量。</p>
+
+<p>短命令难道就不配被统计吗？在这里确实不统计。短于 10 毫秒的命令，第 8 字段永远是 0。不是用了 0 CPU，是根本没测。</p>
+
+<p>那队列里的等待又怎么办？一条命令本身很快，却因为前面堵了 200 毫秒才轮到它，这种事不会出现在慢日志里。</p>
+
+<p>8.12 因此也检查整个事件循环周期，把结果写进日志和 INFO 计数器。</p>
+
+<p>检测结果分两类。只有被动切换，也就是内核把 CPU 从可运行线程手上拿走，标成 starvation；只有主动切换，线程自己在等 I/O 或锁，标成 blocked。</p>
+
+<p>两种都发生就不贴标签，只把数字打出来。</p>
+
+<p><img src="/imgs/202612/2026-12-17-redis-8-12-slowlog-cpu-time-infographic-1.jpg" alt="慢命令的两种死法" /></p>
+
+<h2 id="三个会把你带偏的细节">三个会把你带偏的细节</h2>
+
+<p>第一个是字段位置。第 7 字段原始参数总数是 8.10 加的，第 8 字段 CPU 时间是 8.12 加的。</p>
+
+<p>采集脚本若按固定长度解包，或者读最后一个字段当参数数，升级后就会读错列。按返回数组的实际长度分支处理才稳。</p>
+
+<p>第二个是那个 0。看见 0 就能说线程很闲吗？不能。它表示这次没测，有四种来源：命令短于 10 毫秒、采样被关掉、命令走在阻塞唤醒路径上、以及阻塞结束后被重新执行。</p>
+
+<p>把这四种 0 当成 CPU 很闲，结论会完全反过来。</p>
+
+<p>第三个是平台差异。采样依赖 RUSAGE_THREAD 取线程级 CPU 时间。在没有这个接口的系统上（比如 macOS），会退化成 RUSAGE_SELF，把其他线程的 CPU 也算进来。</p>
+
+<p>结果是 off-CPU 时间偏低，检测容易漏报，标签更少。</p>
+
+<p>采样默认开着，也就是 off-cpu-tracking yes。官方在裸机上测的最坏场景——每次唤醒只处理一个请求——吞吐掉约 1.5% 到 1.7%，流水线负载上看不到稳定回退。极其在意这点开销，可以用 CONFIG SET 关掉，代价是第 8 字段全变成 0。</p>
+
+<p>我在本地把 off-cpu-tracking 设成 no 再跑同一条 EVAL，duration 还是三万多微秒，CPU 字段果然成了 0。这一列的有无，完全由这个开关决定。</p>
+
+<h2 id="升级前要做的事">升级前要做的事</h2>
+
+<p>这个字段解决的是一个真实的老问题：慢日志能告诉你哪条命令慢，却告诉不了你为什么慢。加上 CPU 时间后，命令自己算得慢和线程排队等 CPU，第一次能被同一个数字分开。</p>
+
+<p>要升就先做三件事。把采集脚本改成按数组长度解析，别写死字段数；让监控面板能解释那个 0 的四种来源；最后在自己的负载上跑一遍，看看默认采样开着的这点开销能不能接受。</p>
+
+<p>想深挖实现，官方 PR 把采样窗口、检测规则和性能数据都写得很细，值得对着读一遍。</p>
+
+<h3 id="参考资料">参考资料</h3>
+
+<ul>
+  <li><a href="https://github.com/redis/redis/pull/15907">PR #15907: Add per-command CPU time to SLOWLOG</a></li>
+  <li><a href="https://github.com/redis/redis/releases/tag/8.12.0">Redis 8.12 官方发布说明</a></li>
+  <li><a href="https://redis.io/blog/more-room-for-your-data-and-simpler-application-workflows-in-redis-812/">Redis 8.12: more room for your data, simpler workflows</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="数据库" /><category term="后端开发" /><category term="Redis" /><category term="SLOWLOG" /><category term="off-cpu-tracking" /><category term="慢查询" /><category term="性能调优" /><summary type="html"><![CDATA[摘要：Redis 8.12 给 SLOWLOG 加了第 8 个字段：一条慢命令到底用了多少 CPU。本地实测能分开命令自己慢和线程被饿着，代价是老脚本按固定长度解包会读错列，升级前先看解析。]]></summary></entry></feed>
