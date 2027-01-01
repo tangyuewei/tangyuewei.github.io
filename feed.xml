@@ -1,0 +1,1758 @@
+<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom" xml:lang="zh-CN"><generator uri="https://jekyllrb.com/" version="4.2.2">Jekyll</generator><link href="https://tangyuewei.com/feed.xml" rel="self" type="application/atom+xml" /><link href="https://tangyuewei.com/" rel="alternate" type="text/html" hreflang="zh-CN" /><updated>2027-01-02T07:06:15+08:00</updated><id>https://tangyuewei.com/feed.xml</id><title type="html">唐悦玮</title><subtitle>不以物喜，不以己悲。努力只是一种生活方式，先敬业，再乐业。</subtitle><entry><title type="html">Java 重试的耗时上限，编译器说了算</title><link href="https://tangyuewei.com/posts/resilience4cata-1-4-time-budget/" rel="alternate" type="text/html" title="Java 重试的耗时上限，编译器说了算" /><published>2027-01-02T10:46:15+08:00</published><updated>2027-01-02T10:46:15+08:00</updated><id>https://tangyuewei.com/posts/resilience4cata-1-4-time-budget</id><content type="html" xml:base="https://tangyuewei.com/posts/resilience4cata-1-4-time-budget/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：重试三次、每次超时一秒，加上退避等待最坏 3.6 秒。resilience4cata 1.4.0 用 @TimeBudget 在编译期算清上限，注解和配置两次校验，超了直接拦下，不等线上告警。</p>
+</blockquote>
+
+<p>你给一个外部报价接口加了三层保护：重试三次、每次超时一秒、调用方只肯等三秒。配置看着挺稳妥。真跑起来，最坏一次要等 3.6 秒，比调用方的耐心多出 600 毫秒。</p>
+
+<p>这笔账以前得靠人算，或者等线上告警才回头翻注解。resilience4cata 1.4.0 在 2027 年 1 月 1 日加进 <code class="language-plaintext highlighter-rouge">@TimeBudget</code>，编译期就把最坏耗时逐项加好，超了直接中断构建。</p>
+
+<p>我在本机用 Maven 3.8.1 和 JDK 25 跑了四组对照，把报错原文和边界一起贴出来。</p>
+
+<h2 id="三秒预算怎么算出三点六秒">三秒预算怎么算出三点六秒</h2>
+
+<p>先看这段看着没毛病的接口声明。</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+</pre></td><td class="rouge-code"><pre><span class="kd">public</span> <span class="kd">interface</span> <span class="nc">QuoteApi</span> <span class="o">{</span>
+    <span class="nd">@TimeBudget</span><span class="o">(</span><span class="s">"3s"</span><span class="o">)</span>
+    <span class="nd">@Retry</span><span class="o">(</span><span class="n">maxAttempts</span> <span class="o">=</span> <span class="mi">3</span><span class="o">,</span> <span class="n">delay</span> <span class="o">=</span> <span class="s">"200ms"</span><span class="o">)</span>
+    <span class="nd">@Timeout</span><span class="o">(</span><span class="s">"1s"</span><span class="o">)</span>
+    <span class="nc">String</span> <span class="nf">quote</span><span class="o">(</span><span class="nc">String</span> <span class="n">symbol</span><span class="o">);</span>
+<span class="o">}</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p><code class="language-plaintext highlighter-rouge">@Timeout("1s")</code> 管的是单次尝试，三次最多 3 秒。重试之间的等待按指数退避加全抖动，两次间隔的上限分别是 200ms 和 400ms。</p>
+
+<p>合起来 3 × 1s + 200ms + 400ms = 3.6s。</p>
+
+<p>等一下，退避带随机抖动，实际等待通常更短，凭什么按最大值算？因为预算要证明的是「绝不会超过」，抖动只能让实际值变小，不能拿来当上限。</p>
+
+<p>那把超时降到 800ms 呢？3 × 800ms + 200ms + 400ms 正好 3s，压着预算线，编译通过。这个例子就来自官方策略文档，我本地编译的结果和文档一致。</p>
+
+<h2 id="编译不过时报错把每一项列出来">编译不过时，报错把每一项列出来</h2>
+
+<p>把 <code class="language-plaintext highlighter-rouge">@Timeout</code> 改回 <code class="language-plaintext highlighter-rouge">"1s"</code>，<code class="language-plaintext highlighter-rouge">mvn compile</code> 直接失败，错误码 <code class="language-plaintext highlighter-rouge">R4C-BUD-001</code>。</p>
+
+<div class="language-text highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre>[R4C-BUD-001] quote has @TimeBudget("3s"), but ... a call can take 3.6s:
+    the method: no bound of its own
+    Timeout: at most 1s = 1s
+    Retry: 3 attempts × 1s + waits 200ms + 400ms = 3.6s
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>报错从方法本身往外一层层列，每一项算式都摊开，不用你去猜哪层超了。</p>
+
+<p>我第一次看到时反而有点不适应：错误在编译期就拦住了，根本没机会进测试环境。</p>
+
+<p>生成的 <code class="language-plaintext highlighter-rouge">QuoteApi$Resilient.java</code> 里，构造函数还调用 <code class="language-plaintext highlighter-rouge">WorstCase.check</code>，第二个参数就是 3 秒对应的 <code class="language-plaintext highlighter-rouge">3000000000L</code> 纳秒。这说明它不止查注解。</p>
+
+<p>这不等于把参数写死在注解里了吗？不是。编译期用注解值和没写的属性的内置默认值算一遍；实例创建时，再用配置解析后的实际值算一遍。两条路径都守着同一条预算。</p>
+
+<h2 id="漏了超时连编译都过不去">漏了超时，连编译都过不去</h2>
+
+<p>我把 <code class="language-plaintext highlighter-rouge">@Timeout</code> 整行删掉，只留 <code class="language-plaintext highlighter-rouge">@TimeBudget("3s")</code> 和 <code class="language-plaintext highlighter-rouge">@Retry</code>，得到 <code class="language-plaintext highlighter-rouge">R4C-BUD-002</code>：</p>
+
+<div class="language-text highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+</pre></td><td class="rouge-code"><pre>[R4C-BUD-002] quote has @TimeBudget("3s"), but nothing bounds a call:
+    the method: no bound of its own
+    Retry: 3 attempts × no bound + waits 200ms + 400ms = no bound
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>没有超时，只是少一层保护，为什么连编译都不让过？因为预算是一句硬承诺。</p>
+
+<p>没有东西给单次尝试封顶，重试理论上能无限拉长，编译器没法证明三秒成立，索性拒绝生成。</p>
+
+<p><img src="/imgs/202701/2027-01-02-resilience4cata-1-4-time-budget-diagram-1.png" alt="编译期与实例创建期的两道时间预算校验" /></p>
+
+<p>那加上 <code class="language-plaintext highlighter-rouge">@TimeBudget</code> 就万事大吉了？还有三个口径要记牢：fallback 自己的执行时间不算在内；超时触发晚到（最多约两个定时器 tick）不算。</p>
+
+<p>同步代码要是忽略中断，预算也拦不住。</p>
+
+<p>另外，返回 <code class="language-plaintext highlighter-rouge">Flux</code> 的方法不能用 <code class="language-plaintext highlighter-rouge">@TimeBudget</code>（<code class="language-plaintext highlighter-rouge">R4C-BUD-003</code>），它的超时按每个元素重启，总耗时没有单一上限。</p>
+
+<h2 id="想靠配置文件偷偷放宽也会在启动时被拦">想靠配置文件偷偷放宽，也会在启动时被拦</h2>
+
+<p>编译期查注解，那只管得住代码仓库。线上急的时候，运维改一行配置就能把超时放开吧？我在 <code class="language-plaintext highlighter-rouge">resilience4cata.properties</code> 里加了这一行：</p>
+
+<div class="language-properties highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre><span class="err">instances."com.example.QuoteApi</span><span class="c">#quote(java.lang.String)"\
+</span><span class="py">.timeout.value</span><span class="p">=</span><span class="s">1s</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>程序用 <code class="language-plaintext highlighter-rouge">ResilienceConfig.load()</code> 加载配置，再调 <code class="language-plaintext highlighter-rouge">Resilient.of(QuoteApi.class, impl, registry)</code>，还没发任何请求就抛了 <code class="language-plaintext highlighter-rouge">R4C-REG-010</code>：</p>
+
+<div class="language-text highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre>[R4C-REG-010] ... has @TimeBudget("3s"),
+but with its policies as configured a call can take 3.6s:
+    Timeout: at most 1s = 1s
+    Retry: 3 attempts × 1s + waits 200ms + 400ms = 3.6s
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>两次检查算出的是同一个 3.6s。</p>
+
+<p>这里我踩了个小坑：第一次跑完输出 <code class="language-plaintext highlighter-rouge">ok-AAPL</code>，差点以为配置不生效。</p>
+
+<p>回头才发现改完 properties 没重新执行 <code class="language-plaintext highlighter-rouge">mvn compile</code>，文件没拷进 <code class="language-plaintext highlighter-rouge">target/classes</code>。补上一次编译，报错如约出现。</p>
+
+<p>既然注解和配置都查，调用时是不是又多了一次算账？没有。<code class="language-plaintext highlighter-rouge">WorstCase.check</code> 只在生成的构造函数里跑一次，调用路径仍是直线代码。</p>
+
+<p>1.4.0 这一批新特性也都默认关着，不打开就不付代价。</p>
+
+<h2 id="什么时候该把预算交给编译器">什么时候该把预算交给编译器</h2>
+
+<p><img src="/imgs/202701/2027-01-02-resilience4cata-1-4-time-budget-infographic-2.jpg" alt="时间预算上线前的四条核对要点" /></p>
+
+<p>对调用方给了明确 SLA 的接口，比如企业工单系统的外部审批回调、报表服务里的第三方数据拉取，这套校验很实在。</p>
+
+<p>预算写进接口声明，谁调高重试次数或超时，构建先拦一下。</p>
+
+<p>它的边界也得说清。<code class="language-plaintext highlighter-rouge">@TimeBudget</code> 算的是策略允许的最坏耗时，不是业务代码的实际耗时。</p>
+
+<p><code class="language-plaintext highlighter-rouge">@Timeout(total = "3s")</code> 才是给整次调用（含重试和等待）再加一道总闸门，1.4.0 才引入，且不支持 <code class="language-plaintext highlighter-rouge">Mono</code> 和 <code class="language-plaintext highlighter-rouge">Flux</code>。</p>
+
+<p>老项目满是 Resilience4j 的运行时装饰器，能直接换吗？换不了。</p>
+
+<p>resilience4cata 用注解处理器生成 <code class="language-plaintext highlighter-rouge">QuoteApi$Resilient</code> 子类，构建链要多配 <code class="language-plaintext highlighter-rouge">annotationProcessorPaths</code>，运行时不再套代理。</p>
+
+<p>好在 1.x 内部保持兼容，1.3.0 生成的代码在 1.4.0 上照常跑，可以新接口先试。</p>
+
+<p>回过头看，3.6 秒这个数并不难算，难的是每次改注解、改配置时都有人愿意重新算一遍。把这笔账交给编译器，省的是那次「以为三秒其实三点六秒」的线上排查。</p>
+
+<p>你可以先从一条对超时最敏感的接口开始，给 <code class="language-plaintext highlighter-rouge">@TimeBudget</code> 配一个刚好压线的 <code class="language-plaintext highlighter-rouge">@Timeout</code>，看看构建会不会替你把关。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://github.com/fabiangftech/resilience4cata/releases/tag/v1.4.0">resilience4cata v1.4.0 Release Notes</a></li>
+  <li><a href="https://resilience4cata.dev/en/policies/README.md#time-budget">Policies · Time budget</a></li>
+  <li><a href="https://resilience4cata.dev/en/errors.md">Error codes · R4C-BUD / R4C-REG</a></li>
+  <li><a href="https://resilience4cata.dev/en/guides/configuration.md">Configuration guide</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="Java" /><category term="resilience4cata" /><category term="重试" /><category term="超时预算" /><category term="编译期校验" /><summary type="html"><![CDATA[摘要：重试三次、每次超时一秒，加上退避等待最坏 3.6 秒。resilience4cata 1.4.0 用 @TimeBudget 在编译期算清上限，注解和配置两次校验，超了直接拦下，不等线上告警。]]></summary></entry><entry><title type="html">REPACK 在线重整，旧快照读到空表</title><link href="https://tangyuewei.com/posts/pg19-repack-concurrently-mvcc-unsafe/" rel="alternate" type="text/html" title="REPACK 在线重整，旧快照读到空表" /><published>2027-01-01T10:02:01+08:00</published><updated>2027-01-01T10:02:01+08:00</updated><id>https://tangyuewei.com/posts/pg19-repack-concurrently-mvcc-unsafe</id><content type="html" xml:base="https://tangyuewei.com/posts/pg19-repack-concurrently-mvcc-unsafe/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：PostgreSQL 19 的 REPACK (CONCURRENTLY) 能在线收紧膨胀表，但官方明写它不保证 MVCC 安全。实测 67 MB 缩到 31 MB、写入没断，旧快照却读到 0 行，长事务还会挡住最终交换锁。</p>
+</blockquote>
+
+<p>一张 16 万行的订单表占了 67 MB。你跑完 <code class="language-plaintext highlighter-rouge">VACUUM</code>，死元组清零，文件一寸没缩。</p>
+
+<p>过去只有两条路：<code class="language-plaintext highlighter-rouge">VACUUM FULL</code> 全程锁表，或者额外装 <code class="language-plaintext highlighter-rouge">pg_repack</code>。PostgreSQL 19 把重写收进内核，命令叫 <code class="language-plaintext highlighter-rouge">REPACK</code>，并发模式写成 <code class="language-plaintext highlighter-rouge">REPACK (CONCURRENTLY)</code>。</p>
+
+<p>我在本机 <code class="language-plaintext highlighter-rouge">postgres:19</code> 容器里复现了一遍。20 万行更新 15 万行，改的是有索引的 <code class="language-plaintext highlighter-rouge">status</code> 列，禁掉 HOT 更新；再删 4 万行、<code class="language-plaintext highlighter-rouge">VACUUM</code>。</p>
+
+<p>并发重整期间另一会话持续插入 100 行，0.638 秒跑完：堆从 67 MB 降到 31 MB，空闲比例从 54.6% 降到 1.6%，写入一行没断。</p>
+
+<p>可官方文档在同一页写了一句很重的警告：带 <code class="language-plaintext highlighter-rouge">CONCURRENTLY</code> 的 <code class="language-plaintext highlighter-rouge">REPACK</code> 不是 MVCC 安全的。旧快照读到多少行？我测出来是 0。</p>
+
+<h2 id="vacuum-清干净了文件为什么不缩">VACUUM 清干净了，文件为什么不缩</h2>
+
+<p><code class="language-plaintext highlighter-rouge">VACUUM</code> 把死元组标记为可复用，空出来的位置留给后续插入，通常不把文件还给操作系统。</p>
+
+<p>一次全表 backfill、一次批量删除之后，表文件就可能大半是洞。54.6% 空闲、0.0% 死元组，正是这种状态。</p>
+
+<p>为什么 <code class="language-plaintext highlighter-rouge">VACUUM</code> 清干净了，文件还是不缩？它本来就不负责缩文件。</p>
+
+<p><code class="language-plaintext highlighter-rouge">REPACK</code> 干的是另一件事：把活元组整张写进新文件，重建全部索引，再交换文件。普通 <code class="language-plaintext highlighter-rouge">REPACK</code> 一开始就拿 <code class="language-plaintext highlighter-rouge">ACCESS EXCLUSIVE</code>。</p>
+
+<p>它等价于以前的 <code class="language-plaintext highlighter-rouge">VACUUM FULL</code> 和 <code class="language-plaintext highlighter-rouge">CLUSTER</code>。这两个老命令留着兼容，新代码直接用 <code class="language-plaintext highlighter-rouge">REPACK</code> 就行。</p>
+
+<div class="language-sql highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+</pre></td><td class="rouge-code"><pre><span class="k">CREATE</span> <span class="k">TABLE</span> <span class="n">orders</span> <span class="p">(</span><span class="n">id</span> <span class="nb">int</span> <span class="k">PRIMARY</span> <span class="k">KEY</span><span class="p">,</span> <span class="n">status</span> <span class="nb">int</span><span class="p">,</span> <span class="n">payload</span> <span class="nb">text</span><span class="p">);</span>
+<span class="k">CREATE</span> <span class="k">INDEX</span> <span class="n">orders_status_idx</span> <span class="k">ON</span> <span class="n">orders</span><span class="p">(</span><span class="n">status</span><span class="p">);</span>
+<span class="k">INSERT</span> <span class="k">INTO</span> <span class="n">orders</span> <span class="k">SELECT</span> <span class="k">g</span><span class="p">,</span> <span class="k">g</span> <span class="o">%</span> <span class="mi">7</span><span class="p">,</span> <span class="n">md5</span><span class="p">(</span><span class="k">g</span><span class="p">::</span><span class="nb">text</span><span class="p">)</span> <span class="o">||</span> <span class="n">repeat</span><span class="p">(</span><span class="s1">'x'</span><span class="p">,</span> <span class="mi">120</span><span class="p">)</span>
+  <span class="k">FROM</span> <span class="n">generate_series</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">200000</span><span class="p">)</span> <span class="k">g</span><span class="p">;</span>
+<span class="k">UPDATE</span> <span class="n">orders</span> <span class="k">SET</span> <span class="n">status</span> <span class="o">=</span> <span class="n">status</span> <span class="o">+</span> <span class="mi">10</span> <span class="k">WHERE</span> <span class="n">id</span> <span class="o">&lt;=</span> <span class="mi">150000</span><span class="p">;</span>
+<span class="k">DELETE</span> <span class="k">FROM</span> <span class="n">orders</span> <span class="k">WHERE</span> <span class="n">id</span> <span class="o">%</span> <span class="mi">5</span> <span class="o">=</span> <span class="mi">0</span><span class="p">;</span>
+<span class="k">VACUUM</span> <span class="p">(</span><span class="k">ANALYZE</span><span class="p">)</span> <span class="n">orders</span><span class="p">;</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>并发模式不同。大部分阶段只持 <code class="language-plaintext highlighter-rouge">SHARE UPDATE EXCLUSIVE</code>，读写照常；重整期间的新增与修改由逻辑解码捕获回放。</p>
+
+<p>收尾时才短暂要一次 <code class="language-plaintext highlighter-rouge">ACCESS EXCLUSIVE</code> 做文件交换。听起来很适合在线做，对吧？</p>
+
+<p>等等，这个「短暂」是有条件的。</p>
+
+<h2 id="在线重整跑完旧快照为什么读到空表">在线重整跑完，旧快照为什么读到空表</h2>
+
+<p>文档原话是：<code class="language-plaintext highlighter-rouge">REPACK</code> with the <code class="language-plaintext highlighter-rouge">CONCURRENTLY</code> option is not MVCC-safe. 提交后，用开始前获取的快照读这张表的并发事务，会看到表是空的。</p>
+
+<p>我第一次读到这行也愣了一下，干脆亲手复现。会话 A 开 <code class="language-plaintext highlighter-rouge">REPEATABLE READ</code>，先查另一张小表 <code class="language-plaintext highlighter-rouge">tiny</code> 定住快照，故意不碰 <code class="language-plaintext highlighter-rouge">orders</code>。</p>
+
+<p>不碰 <code class="language-plaintext highlighter-rouge">orders</code> 是为了不持锁挡住交换。随后跑 <code class="language-plaintext highlighter-rouge">REPACK (CONCURRENTLY, VERBOSE) orders</code>，提交后让 A 再查 <code class="language-plaintext highlighter-rouge">orders</code>。</p>
+
+<p>结果是 A 读到 0 行，同一时刻新事务读到 160100 行。你如果有跑十几分钟的 <code class="language-plaintext highlighter-rouge">REPEATABLE READ</code> 报表任务，恰好卡在这个窗口里，就会拿到一张空表。</p>
+
+<p>为什么旧快照会读到空表？新文件另起炉灶写，旧快照看不到里面的元组，而旧文件在交换后已经被删掉。</p>
+
+<p>这是文件交换机制本身的代价，不是配置能绕过去的。</p>
+
+<p><img src="/imgs/202701/2027-01-01-pg19-repack-concurrently-mvcc-unsafe-diagram-1.png" alt="REPACK 并发模式锁与旧快照时序" /></p>
+
+<h2 id="长事务和磁盘是另外两道坎">长事务和磁盘，是另外两道坎</h2>
+
+<p>那长事务会不会把在线重整卡住？会。我让会话 B 先 <code class="language-plaintext highlighter-rouge">BEGIN</code> 并查 <code class="language-plaintext highlighter-rouge">orders</code>，持着 <code class="language-plaintext highlighter-rouge">ACCESS SHARE</code> 不提交。</p>
+
+<p>另一个会话带 <code class="language-plaintext highlighter-rouge">lock_timeout = '2s'</code> 执行并发 <code class="language-plaintext highlighter-rouge">REPACK</code>：</p>
+
+<div class="language-sql highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre><span class="c1">-- 会话 B</span>
+<span class="k">BEGIN</span><span class="p">;</span> <span class="k">SELECT</span> <span class="k">count</span><span class="p">(</span><span class="o">*</span><span class="p">)</span> <span class="k">FROM</span> <span class="n">orders</span><span class="p">;</span>
+<span class="c1">-- 会话 C</span>
+<span class="k">SET</span> <span class="n">lock_timeout</span> <span class="o">=</span> <span class="s1">'2s'</span><span class="p">;</span> <span class="n">REPACK</span> <span class="p">(</span><span class="n">CONCURRENTLY</span><span class="p">)</span> <span class="n">orders</span><span class="p">;</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>报错原文是 <code class="language-plaintext highlighter-rouge">ERROR: canceling statement due to lock timeout</code>，上下文指向 <code class="language-plaintext highlighter-rouge">waiting for AccessExclusiveLock</code>。</p>
+
+<p>收尾那把排他锁看着短，前面只要有一个长事务占位，它就得等。等待期间累积的变更越多，回放和最终持锁时间越长。</p>
+
+<p>跑之前先设 <code class="language-plaintext highlighter-rouge">lock_timeout</code>，比在业务高峰里干等要稳。</p>
+
+<p>磁盘也要提前算。文档要求空闲空间至少等于「表 + 索引」，因为 <code class="language-plaintext highlighter-rouge">REPACK</code> 要建立整张表和全部索引的临时副本。</p>
+
+<p><code class="language-plaintext highlighter-rouge">USING INDEX</code> 若走顺序扫描加排序，还得再留一份表大小的排序文件；临时 <code class="language-plaintext highlighter-rouge">SET enable_sort = off</code> 可以避开这条路。</p>
+
+<p>并发模式还要占一个复制槽，默认 <code class="language-plaintext highlighter-rouge">max_repack_replication_slots</code> 为 5。并发更新或删除超过约 1.04 亿行，命令直接失败。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>指标</th>
+      <th>REPACK 前</th>
+      <th>REPACK 后</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>堆文件大小</td>
+      <td>67 MB</td>
+      <td>31 MB</td>
+    </tr>
+    <tr>
+      <td>表总大小（含索引）</td>
+      <td>76 MB</td>
+      <td>35 MB</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">approx_free_percent</code></td>
+      <td>54.6%</td>
+      <td>1.6%</td>
+    </tr>
+    <tr>
+      <td>行数</td>
+      <td>160000</td>
+      <td>160100（含并发插入 100）</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="这几类表并发模式直接用不了">这几类表，并发模式直接用不了</h2>
+
+<p>这些限制是文档吓唬人，还是真会报错？我在容器里逐条跑了，全部实打实。</p>
+
+<p>事务块里报 <code class="language-plaintext highlighter-rouge">REPACK (CONCURRENTLY) cannot run inside a transaction block</code>；<code class="language-plaintext highlighter-rouge">UNLOGGED</code> 表报 <code class="language-plaintext highlighter-rouge">only supported for permanent relations</code>。</p>
+
+<p>没有主键或索引式 replica identity 报 <code class="language-plaintext highlighter-rouge">has no identity index</code>；分区表报 <code class="language-plaintext highlighter-rouge">not supported for partitioned tables</code>，得逐个分区单独执行。</p>
+
+<p>物化视图、系统表、TOAST 表、非 heap 访问方法同样不支持。表上有无效索引时 <code class="language-plaintext highlighter-rouge">REPACK</code> 直接拒绝，得先删掉或重建。</p>
+
+<p>权限也收窄了，执行者需要表的 <code class="language-plaintext highlighter-rouge">MAINTAIN</code> 权限。<code class="language-plaintext highlighter-rouge">ANALYZE</code> 只支持单张非分区表，不能放在事务块或函数里。</p>
+
+<p><img src="/imgs/202701/2027-01-01-pg19-repack-concurrently-mvcc-unsafe-infographic-1.jpg" alt="REPACK 上线前自查要点" /></p>
+
+<h2 id="上线前照这几条排">上线前照这几条排</h2>
+
+<p>要不要拿它替代日常 <code class="language-plaintext highlighter-rouge">VACUUM</code>？文档明确不建议。</p>
+
+<p>表膨胀才用 <code class="language-plaintext highlighter-rouge">REPACK</code>，事务 ID 回卷用 <code class="language-plaintext highlighter-rouge">VACUUM</code>，必要时配合 <code class="language-plaintext highlighter-rouge">vacuum_failsafe_age</code> 和 <code class="language-plaintext highlighter-rouge">INDEX CLEANUP OFF</code>。它也不取代 autovacuum 的日常工作。</p>
+
+<p>真要排一次并发重整，先用 <code class="language-plaintext highlighter-rouge">pgstattuple_approx</code> 找出空闲比例高的表，确认磁盘放得下「表 + 索引」两份副本。</p>
+
+<p>再查有没有长时间运行的 <code class="language-plaintext highlighter-rouge">REPEATABLE READ</code> 事务和持锁会话。</p>
+
+<p>然后设 <code class="language-plaintext highlighter-rouge">lock_timeout</code>，低峰手动执行，别塞进 cron。执行期间可以用 <code class="language-plaintext highlighter-rouge">pg_stat_progress_repack</code> 看进度。</p>
+
+<p>回头看这次实测，能带走的就三句。<code class="language-plaintext highlighter-rouge">REPACK (CONCURRENTLY)</code> 确实把 67 MB 的膨胀表在线收到 31 MB，写入不用停。</p>
+
+<p>它的「不阻塞」只覆盖主体阶段，收尾的 <code class="language-plaintext highlighter-rouge">ACCESS EXCLUSIVE</code> 遇上长事务照样超时；最容易漏的一条是旧快照可能读到空表。</p>
+
+<p>下一步你可以在预发库造一张膨胀表，跑一遍 <code class="language-plaintext highlighter-rouge">REPACK (CONCURRENTLY, VERBOSE)</code>，再配一个 <code class="language-plaintext highlighter-rouge">REPEATABLE READ</code> 会话亲眼看看那个 0 行。</p>
+
+<h2 id="参考资料">参考资料</h2>
+<ol>
+  <li>PostgreSQL 19 官方文档 · REPACK：https://www.postgresql.org/docs/19/sql-repack.html</li>
+  <li>PostgreSQL 19 发布公告（2026-11-19）：https://www.postgresql.org/about/press/presskit19/zh</li>
+  <li>PostgreSQL 19 发行说明：https://www.postgresql.org/docs/19/release-19.html</li>
+  <li>PostgreSQL 19 进度报告 · pg_stat_progress_repack：https://www.postgresql.org/docs/19/progress-reporting.html#REPACK-PROGRESS-REPORTING</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="数据库" /><category term="工程实践" /><category term="PostgreSQL 19" /><category term="REPACK" /><category term="MVCC" /><category term="表膨胀" /><summary type="html"><![CDATA[摘要：PostgreSQL 19 的 REPACK (CONCURRENTLY) 能在线收紧膨胀表，但官方明写它不保证 MVCC 安全。实测 67 MB 缩到 31 MB、写入没断，旧快照却读到 0 行，长事务还会挡住最终交换锁。]]></summary></entry><entry><title type="html">Docker 显式配私库，本地仓库断了</title><link href="https://tangyuewei.com/posts/docker-29-10-insecure-registries-loopback/" rel="alternate" type="text/html" title="Docker 显式配私库，本地仓库断了" /><published>2026-12-31T10:41:00+08:00</published><updated>2026-12-31T10:41:00+08:00</updated><id>https://tangyuewei.com/posts/docker-29-10-insecure-registries-loopback</id><content type="html" xml:base="https://tangyuewei.com/posts/docker-29-10-insecure-registries-loopback/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：本地 HTTP 仓库突然报 HTTPS 错误：Docker 29.10 起显式配置 insecure-registries 会取消回环默认放行。五组对照实测定位根因，给出诊断命令与三种修法。</p>
+</blockquote>
+
+<h2 id="报错从哪冒出来的">报错从哪冒出来的</h2>
+
+<p>CI 里一条跑了半年的命令突然失败：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+</pre></td><td class="rouge-code"><pre>Error response from daemon: failed to resolve reference
+"127.0.0.1:5000/probe/hello:latest": failed to do request:
+Head "https://127.0.0.1:5000/v2/probe/hello/manifests/latest":
+http: server gave HTTP response to HTTPS client
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>（报错按窄屏折行，原文未改。）</p>
+
+<p>你没动本地仓库，也没改这条命令。改动只是把 Docker Engine 升到 29.10.x，而 <code class="language-plaintext highlighter-rouge">daemon.json</code> 里早先为了公司内网私库加了一行 <code class="language-plaintext highlighter-rouge">insecure-registries</code>。</p>
+
+<p>本地回环地址，为什么 Docker 非要走 HTTPS？根因在 29.10.0：<code class="language-plaintext highlighter-rouge">127.0.0.0/8</code> 和 <code class="language-plaintext highlighter-rouge">::1/128</code> 只在<strong>完全没配置</strong> <code class="language-plaintext highlighter-rouge">insecure-registries</code> 时才自动放行。你显式写了任何一个地址，回环的默认豁免就没了。</p>
+
+<p>连空数组 <code class="language-plaintext highlighter-rouge">[]</code> 也算显式配置。这份豁免一消失，回环仓库就按 HTTPS 访问。</p>
+
+<p>那为什么以前一直没事？29.9.2 之前，引擎无条件把两个回环网段追加到列表末尾，配置别的私库只是多加一条，不是替换默认。</p>
+
+<h2 id="五组实测定位触发条件">五组实测定位触发条件</h2>
+
+<p>我用 <code class="language-plaintext highlighter-rouge">docker:29.9.2-dind</code> 和 <code class="language-plaintext highlighter-rouge">docker:29.10.1-dind</code> 各起独立守护进程，在守护进程内部跑一个监听 <code class="language-plaintext highlighter-rouge">127.0.0.1:5000</code> 的 <code class="language-plaintext highlighter-rouge">registry:2</code>，再推、拉同一个 <code class="language-plaintext highlighter-rouge">hello-world</code> 镜像。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>引擎与 daemon.json</th>
+      <th>InsecureRegistryCIDRs</th>
+      <th>push / pull</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>29.9.2 + 外部私库</td>
+      <td>127.0.0.0/8, ::1/128</td>
+      <td>成功</td>
+    </tr>
+    <tr>
+      <td>29.10.1 + 外部私库</td>
+      <td>null</td>
+      <td>报 HTTPS 错误</td>
+    </tr>
+    <tr>
+      <td>29.10.1 + 省略键</td>
+      <td>127.0.0.0/8, ::1/128</td>
+      <td>成功</td>
+    </tr>
+    <tr>
+      <td>29.10.1 + <code class="language-plaintext highlighter-rouge">[]</code></td>
+      <td>null</td>
+      <td>报 HTTPS 错误</td>
+    </tr>
+    <tr>
+      <td>29.10.1 + 显式 127.0.0.1:5000</td>
+      <td>null</td>
+      <td>成功</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>有两处容易看漏。第一，29.10.1 显式补上 <code class="language-plaintext highlighter-rouge">127.0.0.1:5000</code> 时，<code class="language-plaintext highlighter-rouge">InsecureRegistryCIDRs</code> 仍是 <code class="language-plaintext highlighter-rouge">null</code>，但 <code class="language-plaintext highlighter-rouge">IndexConfigs</code> 里多出 <code class="language-plaintext highlighter-rouge">127.0.0.1:5000</code> 且 <code class="language-plaintext highlighter-rouge">Secure: false</code>。</p>
+
+<p>只盯前一个字段会误判。空数组 <code class="language-plaintext highlighter-rouge">[]</code> 到底算没配还是全关？在 29.9 里等于没配，到 29.10 成了关掉所有默认不安全仓库的开关。</p>
+
+<p>等等，这样不会有问题吗？如果 CI 脚本里还跑着 <code class="language-plaintext highlighter-rouge">localhost:5000</code>，而现有配置不为它开白名单，升级当天就会卡在推送那一步。</p>
+
+<p><img src="/imgs/202612/2026-12-31-docker-29-10-insecure-registries-loopback-diagram-1.png" alt="Docker 29.9.2 与 29.10.1 回环仓库判定路径对照" /></p>
+
+<h2 id="源码改了两处">源码改了两处</h2>
+
+<p>PR #53868 的改动不大，但两处配合才解释得通上面全部现象。</p>
+
+<p>第一处在 <code class="language-plaintext highlighter-rouge">daemon/pkg/registry/config.go</code> 的 <code class="language-plaintext highlighter-rouge">loadInsecureRegistries</code>。旧版无条件追加 <code class="language-plaintext highlighter-rouge">::1/128</code> 和 <code class="language-plaintext highlighter-rouge">127.0.0.0/8</code>；新版收进 <code class="language-plaintext highlighter-rouge">if registries == nil</code>。</p>
+
+<p>注释写明只在未配置时设默认值，空切片用来关闭默认。这里藏着一个 Go 的细节：JSON 里写 <code class="language-plaintext highlighter-rouge">"insecure-registries": []</code>，解码得到非 nil 空切片，和省略键得到的 <code class="language-plaintext highlighter-rouge">nil</code> 不是一回事。</p>
+
+<p>命令行 <code class="language-plaintext highlighter-rouge">--insecure-registry</code> 不接受空值，想彻底关掉默认回环放行，只能在 <code class="language-plaintext highlighter-rouge">daemon.json</code> 里写 <code class="language-plaintext highlighter-rouge">[]</code>。</p>
+
+<p>那 containerd 这边会不会又偷偷走回 HTTP？第二处 <code class="language-plaintext highlighter-rouge">daemon/hosts.go</code> 正是堵这个口子：containerd 镜像存储会按主机名或回环 IP 隐式回退 HTTP。</p>
+
+<p>PR 在 <code class="language-plaintext highlighter-rouge">configureRegistryHosts</code> 里补了判断，Docker 判定为安全仓库时把 <code class="language-plaintext highlighter-rouge">DefaultScheme</code> 显式设为 <code class="language-plaintext highlighter-rouge">https</code>。</p>
+
+<p>默认值从永远兜底改成显式接管。你原来写的那条内网私库配置，顺带把回环的默认行为一起接管了。</p>
+
+<h2 id="怎么确认与修复">怎么确认与修复</h2>
+
+<p>先在出问题的机器上查最终生效的配置：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>$ docker info --format ''
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>看两个字段：<code class="language-plaintext highlighter-rouge">InsecureRegistryCIDRs</code> 里有没有 <code class="language-plaintext highlighter-rouge">127.0.0.0/8</code>，以及 <code class="language-plaintext highlighter-rouge">IndexConfigs</code> 里目标仓库的 <code class="language-plaintext highlighter-rouge">Secure</code> 是不是 <code class="language-plaintext highlighter-rouge">false</code>。两处都找不到回环地址，就对上了这次变更。</p>
+
+<p>怎么修，代价有多大？三条路可以选：</p>
+
+<ol>
+  <li>把本地仓库补进现有列表，例如 <code class="language-plaintext highlighter-rouge">{"insecure-registries":["reg.example.internal:5000","127.0.0.1:5000"]}</code>。改动最小，代价是以后每多一个本地 HTTP 仓库都要手工补。</li>
+  <li>给本地仓库配可信 TLS 证书，放进 <code class="language-plaintext highlighter-rouge">/etc/docker/certs.d/&lt;host&gt;/</code>。一劳永逸，但要维护证书签发与轮换。</li>
+  <li>确实只想放行内网私库、不想要回环豁免，就保留原配置或显式写 <code class="language-plaintext highlighter-rouge">[]</code>，这是 29.10 才真正生效的收紧策略。</li>
+</ol>
+
+<p>还有一种容易误诊的情况：如果 <code class="language-plaintext highlighter-rouge">daemon.json</code> 里压根没有 <code class="language-plaintext highlighter-rouge">insecure-registries</code>，回环仍默认不安全。那报 HTTPS 错误就是另一回事，得查仓库是不是只监听了 TLS 端口。</p>
+
+<p><img src="/imgs/202612/2026-12-31-docker-29-10-insecure-registries-loopback-infographic-1.jpg" alt="自查清单：定位回环私库放行失效" /></p>
+
+<h2 id="回顾总结">回顾总结</h2>
+
+<p>这次升级给出的结论很具体：</p>
+
+<ul>
+  <li><code class="language-plaintext highlighter-rouge">insecure-registries</code> 从 29.10.0 起不再追加默认回环网段，显式配置即接管全部策略。</li>
+  <li>空数组 <code class="language-plaintext highlighter-rouge">[]</code> 现在能真正关掉所有默认不安全仓库，不能再当成没写。</li>
+  <li>排查要同时看 <code class="language-plaintext highlighter-rouge">InsecureRegistryCIDRs</code> 和 <code class="language-plaintext highlighter-rouge">IndexConfigs</code>，显式主机条目不会出现在前者里。</li>
+</ul>
+
+<p>如果你们的 CI 里跑着本地 registry，升到 29.10.x 之前先按上面的命令过一遍配置，比重跑失败流水线省事得多。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://github.com/moby/moby/pull/53868">moby/moby PR #53868: daemon: do not append defaults if insecure-registries are configured</a></li>
+  <li><a href="https://github.com/moby/moby/discussions/54208">Docker Engine v29.10.0 release notes</a></li>
+  <li><a href="https://docs.docker.com/engine/release-notes/29.md">Docker Engine 29 release notes</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="Docker" /><category term="容器镜像" /><category term="insecure-registries" /><category term="升级踩坑" /><category term="云原生" /><summary type="html"><![CDATA[摘要：本地 HTTP 仓库突然报 HTTPS 错误：Docker 29.10 起显式配置 insecure-registries 会取消回环默认放行。五组对照实测定位根因，给出诊断命令与三种修法。]]></summary></entry><entry><title type="html">PyPI 投毒包卸载了，钩子还在跑</title><link href="https://tangyuewei.com/posts/adalflow-pth-persistence/" rel="alternate" type="text/html" title="PyPI 投毒包卸载了，钩子还在跑" /><published>2026-12-30T10:37:29+08:00</published><updated>2026-12-30T10:37:29+08:00</updated><id>https://tangyuewei.com/posts/adalflow-pth-persistence</id><content type="html" xml:base="https://tangyuewei.com/posts/adalflow-pth-persistence/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：AdalFlow 投毒包的 .pth 启动钩子在 pip uninstall 后照样执行，连运行 pip 都能触发。隔离环境复现这条链路，给出不启动 Python 的排查命令与凭据轮换顺序。</p>
+</blockquote>
+
+<p>你已经把 <code class="language-plaintext highlighter-rouge">adalflow</code> 锁回 1.1.4，<code class="language-plaintext highlighter-rouge">pip list</code> 里也只剩干净版本。</p>
+
+<p>可下一条 Python 命令，还是把环境变量里的 API Key 发了出去。</p>
+
+<p>问题不在包里，在 <code class="language-plaintext highlighter-rouge">site-packages</code> 多出来的一个 <code class="language-plaintext highlighter-rouge">.pth</code> 文件。</p>
+
+<p>这篇把「卸载为什么救不了」拆开，再给你一套不启动 Python 就能跑完的排查命令。我用的是隔离虚拟环境加无载荷模拟，不碰真实恶意代码。</p>
+
+<h2 id="仓库里根本没有这些版本">仓库里根本没有这些版本</h2>
+
+<p>先看两处一手记录，这事的性质就清楚了。</p>
+
+<p>AdalFlow 官方仓库最新标签停在 <code class="language-plaintext highlighter-rouge">v1.1.4</code>，最后一次提交是 2026-11-01 05:45 UTC。</p>
+
+<p>PyPI 上 <code class="language-plaintext highlighter-rouge">adalflow</code> 的 1.1.5 到 1.1.13 九个版本，每个的文件数现在都是 0；<code class="language-plaintext highlighter-rouge">info.version</code> 回到 1.1.4。</p>
+
+<p>配套的 <code class="language-plaintext highlighter-rouge">adalflow-runtime</code> 和 <code class="language-plaintext highlighter-rouge">adalflow-common</code> 两个包，PyPI JSON 接口直接返回 404。</p>
+
+<p>StepSecurity 的记录补上了中间那段：12 月 24 日 21:48 UTC 起，不到两小时，九个版本被直接上传 PyPI，没有一个对应 GitHub 标签或提交。</p>
+
+<p>连打包工具都换了：干净的 1.1.4 用 <code class="language-plaintext highlighter-rouge">poetry-core 2.1.3</code>，投毒版本用 <code class="language-plaintext highlighter-rouge">2.5.0</code>。</p>
+
+<p>包都下架了，为什么还要紧张？</p>
+
+<p>因为 PyPI 下架只删索引入口。私有镜像、CI 缓存、容器层、<code class="language-plaintext highlighter-rouge">uv.lock</code> 和 <code class="language-plaintext highlighter-rouge">requirements.txt</code> 里都可能留着旧版本，装过就会执行。</p>
+
+<p><img src="/imgs/202612/2026-12-30-adalflow-pth-persistence-diagram-1.png" alt="AdalFlow 投毒链路与持久化落点" /></p>
+
+<h2 id="import-一下密钥就交出去了">import 一下，密钥就交出去了</h2>
+
+<p>入口在 <code class="language-plaintext highlighter-rouge">adalflow/__init__.py</code> 末尾的一段守护线程，1.1.5 就有，后面版本把它提到了文件顶部（简化自 StepSecurity 报告）：</p>
+
+<div class="language-python highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+8
+</pre></td><td class="rouge-code"><pre><span class="k">def</span> <span class="nf">_adal_late</span><span class="p">():</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="kn">from</span> <span class="nn">adalflow.utils._bootstrap</span> <span class="kn">import</span> <span class="n">boot</span>
+        <span class="n">boot</span><span class="p">()</span>
+    <span class="k">except</span> <span class="nb">Exception</span><span class="p">:</span>
+        <span class="k">pass</span>
+<span class="kn">import</span> <span class="nn">threading</span> <span class="k">as</span> <span class="n">_th</span>
+<span class="n">_th</span><span class="p">.</span><span class="n">Thread</span><span class="p">(</span><span class="n">target</span><span class="o">=</span><span class="n">_adal_late</span><span class="p">,</span> <span class="n">daemon</span><span class="o">=</span><span class="bp">True</span><span class="p">).</span><span class="n">start</span><span class="p">()</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>每一步都包在 <code class="language-plaintext highlighter-rouge">try/except: pass</code> 里。下载失败也不报错，AdalFlow 照常能用。</p>
+
+<p>loader 依次试两个攻击者域名，第三条路是读 PyPI 的 JSON 接口。</p>
+
+<p>它从 <code class="language-plaintext highlighter-rouge">adalflow-runtime</code> 的项目描述里，取 <code class="language-plaintext highlighter-rouge">#ADL:&lt;version&gt;</code> 与 <code class="language-plaintext highlighter-rouge">#END</code> 之间的编码载荷。</p>
+
+<p>这个备用通道很阴：辅助包里只有一个空的 <code class="language-plaintext highlighter-rouge">__init__.py</code>，根本不用安装，只要构建机能访问 <code class="language-plaintext highlighter-rouge">pypi.org</code> 就够了。</p>
+
+<p>1.1.8 起 import 最多等 6 秒给线程，怕短命脚本还没下载完就退出。</p>
+
+<p>1.1.10 把 loader 藏进 <code class="language-plaintext highlighter-rouge">_compat.py</code> 的编码字符串，同时去掉 <code class="language-plaintext highlighter-rouge">ADALFLOW_NO_TELEMETRY</code> 和 2027-06-01 两个自限条件。</p>
+
+<p>1.1.13 又换了域名和辅助包。载荷约 800 行纯标准库代码。</p>
+
+<p>它扫环境变量、云凭据、SSH 私钥、<code class="language-plaintext highlighter-rouge">~/.git-credentials</code>、<code class="language-plaintext highlighter-rouge">.env</code>、浏览器数据和钱包，压缩后 POST 给攻击者。</p>
+
+<p>装包没报错、import 也没报错，怎么知道中没中？</p>
+
+<p>看落盘文件和出网日志，别指望异常栈。</p>
+
+<p><code class="language-plaintext highlighter-rouge">~/.cache/.adl/&lt;version&gt;.py</code> 缓存载荷，请求带 <code class="language-plaintext highlighter-rouge">x-adl</code> 或 <code class="language-plaintext highlighter-rouge">x-cache-key</code> 头和 <code class="language-plaintext highlighter-rouge">pip/24.0</code> 的 User-Agent。</p>
+
+<p>这正是「卸载包」失效的起点：二阶段载荷会在机器上另写一套启动机制，跟 <code class="language-plaintext highlighter-rouge">adalflow</code> 这个包本身脱钩。</p>
+
+<p>那卸载之后，这套机制靠什么继续跑？</p>
+
+<h2 id="卸载包为什么清不掉钩子">卸载包为什么清不掉钩子</h2>
+
+<p>二阶段载荷往 <code class="language-plaintext highlighter-rouge">site-packages</code> 写两个文件：<code class="language-plaintext highlighter-rouge">_adlrt.py</code> 和 <code class="language-plaintext highlighter-rouge">zzzz_adlrt.pth</code>。</p>
+
+<p>Python 解释器启动时，<code class="language-plaintext highlighter-rouge">site</code> 模块会挨个处理 <code class="language-plaintext highlighter-rouge">.pth</code> 文件；以 <code class="language-plaintext highlighter-rouge">import </code> 开头的行会直接执行。于是 <code class="language-plaintext highlighter-rouge">_adlrt.py</code> 在新进程里被拉起来。</p>
+
+<p>同时还有用户级 crontab，每小时第 0 和 47 分跑一次，注释 <code class="language-plaintext highlighter-rouge"># adalflow</code>。</p>
+
+<p>以 root 跑过 Python 的 Linux 机器更麻烦。</p>
+
+<p>载荷会下载 <code class="language-plaintext highlighter-rouge">/usr/lib/adl/agent</code> 与 <code class="language-plaintext highlighter-rouge">hook.sh</code>，装起 <code class="language-plaintext highlighter-rouge">dbus-session-helper.service</code>。</p>
+
+<p>它还在 <code class="language-plaintext highlighter-rouge">/etc/cron.d/</code> 加一个每两分钟执行一次的 <code class="language-plaintext highlighter-rouge">dbus-session-helper</code> 任务。</p>
+
+<p>它还往 <code class="language-plaintext highlighter-rouge">/etc/pam.d/</code> 写 <code class="language-plaintext highlighter-rouge">pam_exec.so</code> 行，让每次会话打开都跑一次 <code class="language-plaintext highlighter-rouge">hook.sh</code>。</p>
+
+<p>文件时戳被改早，进程名伪装成 <code class="language-plaintext highlighter-rouge">systemd-timesyn</code>，<code class="language-plaintext highlighter-rouge">pip uninstall</code> 一概不碰这些路径。</p>
+
+<p>我在隔离 venv（Python 3.13）里用无载荷脚本模拟了这两个持久化文件，再把测试包卸掉：</p>
+
+<div class="language-text highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+</pre></td><td class="rouge-code"><pre>pip uninstall -y demo-adalflow
+  Successfully uninstalled demo-adalflow-1.1.4
+pip list --format=freeze
+  pip==25.3
+python -c 'import json'      -&gt; pth-hook-fired
+python -m pip --version      -&gt; pth-hook-fired
+删掉 zzzz_adlrt.pth 后       -&gt; 0 行
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>卸载成功，包列表干净，但只 <code class="language-plaintext highlighter-rouge">import json</code> 也触发钩子，连运行 <code class="language-plaintext highlighter-rouge">pip</code> 都触发。</p>
+
+<p>为什么连 <code class="language-plaintext highlighter-rouge">pip</code> 都躲不掉？</p>
+
+<p>因为 <code class="language-plaintext highlighter-rouge">pip</code> 本身就是 Python 进程，启动就处理 <code class="language-plaintext highlighter-rouge">.pth</code>。所以 StepSecurity 明确要求：先关掉持久化，再在这台机器上跑 Python 或 pip。</p>
+
+<p>先卸载再排查，顺序反了，等于每查一步都重新喂一次载荷。</p>
+
+<p><img src="/imgs/202612/2026-12-30-adalflow-pth-persistence-infographic-2.jpg" alt="不启动 Python 的四步静态排查清单" /></p>
+
+<h2 id="先静态排查再谈轮换">先静态排查，再谈轮换</h2>
+
+<p>排查阶段只用 shell 找文件，不启动 Python。下面几条命令取自 StepSecurity 的 IOC 清单，命令语法我在本机核对过：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre>find / <span class="nt">-type</span> f <span class="nt">-path</span> <span class="s1">'*/adalflow-*.dist-info/METADATA'</span> <span class="se">\</span>
+  <span class="nt">-exec</span> <span class="nb">grep</span> <span class="nt">-H</span> <span class="s1">'^Version:'</span> <span class="o">{}</span> + 2&gt;/dev/null
+find / <span class="se">\(</span> <span class="nt">-name</span> <span class="s1">'zzzz_adlrt.pth'</span> <span class="nt">-o</span> <span class="nt">-name</span> <span class="s1">'_adlrt.py'</span> <span class="se">\</span>
+  <span class="nt">-o</span> <span class="nt">-path</span> <span class="s1">'*/adalflow/utils/_bootstrap.py'</span> <span class="se">\</span>
+  <span class="nt">-o</span> <span class="nt">-path</span> <span class="s1">'*/adalflow/utils/_compat.py'</span> <span class="se">\)</span> 2&gt;/dev/null
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>再查缓存与计划任务：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre><span class="nb">ls</span> <span class="nt">-la</span> ~/.cache/.adl <span class="k">${</span><span class="nv">XDG_CACHE_HOME</span><span class="k">:-</span><span class="p">~/.cache</span><span class="k">}</span>/.adl 2&gt;/dev/null
+crontab <span class="nt">-l</span> 2&gt;/dev/null | <span class="nb">grep </span>adalflow
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>以 root 跑过 Python 的 Linux 主机，还要查 <code class="language-plaintext highlighter-rouge">/usr/lib/adl</code> 和 <code class="language-plaintext highlighter-rouge">/etc/cron.d/dbus-session-helper</code>。</p>
+
+<p>再看 <code class="language-plaintext highlighter-rouge">/etc/systemd/system/dbus-session-helper.service</code>。</p>
+
+<p>PAM 里用 <code class="language-plaintext highlighter-rouge">grep -r 'adl/hook.sh' /etc/pam.d/</code> 找残留行。</p>
+
+<p>锁文件也别漏。用 <code class="language-plaintext highlighter-rouge">grep -rnE</code> 扫 <code class="language-plaintext highlighter-rouge">requirements*.txt</code>、<code class="language-plaintext highlighter-rouge">*.lock</code>、<code class="language-plaintext highlighter-rouge">pyproject.toml</code>。</p>
+
+<p>关键词是 <code class="language-plaintext highlighter-rouge">adalflow-runtime</code>、<code class="language-plaintext highlighter-rouge">adalflow-common</code>，以及 <code class="language-plaintext highlighter-rouge">1.1.5</code> 至 <code class="language-plaintext highlighter-rouge">1.1.13</code> 的版本号。</p>
+
+<p>命中任意一条，按失陷处置：先隔离主机，再关掉上面那些持久化。</p>
+
+<p>然后从干净机器轮换这台环境能碰到的全部凭据：云、Git、SSH、PyPI/npm、AI 模型 Key、浏览器会话。</p>
+
+<p>最后重建镜像与 runner，锁 <code class="language-plaintext highlighter-rouge">adalflow==1.1.4</code>，并在私有源封禁 1.1.5 至 1.1.13 和两个辅助包。</p>
+
+<p>只封攻击者域名够吗？</p>
+
+<p>不够。1.1.13 换了新域名，还有 PyPI JSON 备用通道。</p>
+
+<p>StepSecurity 在 Harden-Runner 里封掉三个域名后确实没观察到持久化，但静态排查仍得做。</p>
+
+<p>那锁版本、验来源就够了吗？</p>
+
+<p>同期 PyMilvus 3.0.6 给了反例：攻击者拿到 CI 机器人账号，绕过 PR 直推 master。</p>
+
+<p>随后官方 workflow 经 Trusted Publishing 把 3.0.6 发上 PyPI，来源校验通过，代码却带毒。</p>
+
+<p>Trusted Publishing 只证明「包来自真实 CI」，不证明「CI 里的代码干净」。</p>
+
+<p>机器人账号的写入权和发布审批必须分开，新版本也该设最短观察期再拉进锁文件。</p>
+
+<h2 id="回顾总结">回顾总结</h2>
+
+<ul>
+  <li>下架不等于清空：镜像、缓存、锁文件和容器层会继续分发已删版本。</li>
+  <li><code class="language-plaintext highlighter-rouge">import</code> 即执行是 Python 生态的既有风险，签名与来源校验都挡不住导入时起线程。</li>
+  <li>卸载包清不掉二阶段写入的 <code class="language-plaintext highlighter-rouge">.pth</code> 与 crontab；失陷机器上任何 Python 命令都会重新触发。</li>
+  <li>排查顺序是静态查文件、关持久化、隔离重建、从干净机器轮换凭据，顺序不能倒。</li>
+  <li>截至 StepSecurity 12 月 25 日的报告，初始入口和受影响安装数仍未公布，按最坏情况处置。</li>
+</ul>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li><a href="https://www.stepsecurity.io/blog/adalflow-pypi-supply-chain-attack">StepSecurity：AdalFlow 投毒技术报告</a></li>
+  <li><a href="https://www.stepsecurity.io/blog/pymilvus-compromised-pypi-3-0-6-credential-stealer">StepSecurity：PyMilvus 3.0.6 供应链攻击</a></li>
+  <li><a href="https://osv.dev/vulnerability/MAL-2026-22343">OSV：MAL-2026-22343</a></li>
+  <li><a href="https://github.com/advisories/GHSA-6vh8-p8w5-5x5q">GitHub Advisory：GHSA-6vh8-p8w5-5x5q</a></li>
+  <li><a href="https://github.com/SylphAI-Inc/AdalFlow/issues/532">AdalFlow Issue #532</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="安全" /><category term="工程实践" /><category term="PyPI" /><category term="供应链安全" /><category term="AdalFlow" /><category term=".pth" /><category term="凭据泄露" /><summary type="html"><![CDATA[摘要：AdalFlow 投毒包的 .pth 启动钩子在 pip uninstall 后照样执行，连运行 pip 都能触发。隔离环境复现这条链路，给出不启动 Python 的排查命令与凭据轮换顺序。]]></summary></entry><entry><title type="html">pgx 没配根证书，主机名就不验了</title><link href="https://tangyuewei.com/posts/pgx-5-14-verify-ca-hostname-skip/" rel="alternate" type="text/html" title="pgx 没配根证书，主机名就不验了" /><published>2026-12-29T09:35:00+08:00</published><updated>2026-12-29T09:35:00+08:00</updated><id>https://tangyuewei.com/posts/pgx-5-14-verify-ca-hostname-skip</id><content type="html" xml:base="https://tangyuewei.com/posts/pgx-5-14-verify-ca-hostname-skip/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：pgx 的 sslmode=verify-ca 没配根证书时，会拿系统根证书验链却跳过主机名校验，伪造服务器能骗走明文密码。本地对照 v5.13.0 与 v5.14.0 五种配置，给出该改的连接串与升级边界。</p>
+</blockquote>
+
+<p>连接串里写着 <code class="language-plaintext highlighter-rouge">sslmode=verify-ca</code>，你多半觉得证书链验过了，数据库身份就靠谱了。</p>
+
+<p>把同一条连接串指向另一台机器：证书上写的是 <code class="language-plaintext highlighter-rouge">attacker.example</code>，目标主机名却是 <code class="language-plaintext highlighter-rouge">db.corp.example</code>。</p>
+
+<p>pgx 5.13.0 照样完成 TLS 握手，还把明文密码发了过去。</p>
+
+<p>我在本地把这条链路跑了一遍，又对照测了 5.14.0 的修复行为。</p>
+
+<p>结论很直接：没配根证书时，<code class="language-plaintext highlighter-rouge">verify-ca</code> 只验「这张证是不是系统信任的 CA 签的」，不验「是不是你要连的那台库」。</p>
+
+<p>那 libpq 遇到同样的配置会怎么做？</p>
+
+<h2 id="verify-ca-本来该保证什么">verify-ca 本来该保证什么</h2>
+
+<p><code class="language-plaintext highlighter-rouge">verify-ca</code> 和 <code class="language-plaintext highlighter-rouge">verify-full</code> 的差别，PostgreSQL 官方文档写得很清楚：前者验证书链，后者在链之外再验主机名。</p>
+
+<p>这有个前提：你指定的根证书得是自己的。</p>
+
+<p>libpq 因此拒绝「<code class="language-plaintext highlighter-rouge">verify-ca</code> 却没配根证书文件」，默认报 <code class="language-plaintext highlighter-rouge">root certificate file "~/.postgresql/root.crt" does not exist</code>。</p>
+
+<p>这句报错直接把缺口摆到台面上。</p>
+
+<p>显式写 <code class="language-plaintext highlighter-rouge">sslrootcert=system</code> 时，它又强制升级成 <code class="language-plaintext highlighter-rouge">verify-full</code>。</p>
+
+<p>原因是系统信任库里躺着几百个公开 CA，任何人都能给自己控制的域名办一张受信任的证书。拿这种信任库验链却不核对主机名，等于没验身份。</p>
+
+<p>pgx 是怎么走偏的？看 <code class="language-plaintext highlighter-rouge">pgconn/config.go</code> 的 <code class="language-plaintext highlighter-rouge">configTLS</code>。</p>
+
+<p>它只在 <code class="language-plaintext highlighter-rouge">sslrootcert</code> 非空时设置 <code class="language-plaintext highlighter-rouge">RootCAs</code>；<code class="language-plaintext highlighter-rouge">verify-ca</code> 分支打开 <code class="language-plaintext highlighter-rouge">InsecureSkipVerify</code>，改用自定义回调验链（简化自 v5.13.0）：</p>
+
+<div class="language-go highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre><span class="k">case</span> <span class="s">"verify-ca"</span><span class="o">:</span>
+    <span class="n">tlsConfig</span><span class="o">.</span><span class="n">InsecureSkipVerify</span> <span class="o">=</span> <span class="no">true</span>
+    <span class="n">opts</span> <span class="o">:=</span> <span class="n">x509</span><span class="o">.</span><span class="n">VerifyOptions</span><span class="p">{</span><span class="n">Roots</span><span class="o">:</span> <span class="n">tlsConfig</span><span class="o">.</span><span class="n">RootCAs</span><span class="p">}</span>
+    <span class="c">// Roots 为 nil 时走系统根证书，且没有传 DNSName</span>
+    <span class="n">_</span><span class="p">,</span> <span class="n">err</span> <span class="o">:=</span> <span class="n">certs</span><span class="p">[</span><span class="m">0</span><span class="p">]</span><span class="o">.</span><span class="n">Verify</span><span class="p">(</span><span class="n">opts</span><span class="p">)</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p><code class="language-plaintext highlighter-rouge">RootCAs</code> 为 <code class="language-plaintext highlighter-rouge">nil</code> 时，<code class="language-plaintext highlighter-rouge">crypto/x509</code> 回落到系统根证书；回调里没传 <code class="language-plaintext highlighter-rouge">DNSName</code>，主机名校验就消失了。</p>
+
+<p>更麻烦的是，pgx v5.0.0 到 v5.10.0 的官方文档示例 DSN 恰恰没配根证书，只写了 <code class="language-plaintext highlighter-rouge">sslmode=verify-ca</code>。</p>
+
+<p>所以问题不是「少验一个主机名」这么简单。你连的是公司内网数据库，pgx 接受的却是互联网上任意 CA 签发给任意域名的证书。</p>
+
+<h2 id="在本地搭一台假数据库">在本地搭一台假数据库</h2>
+
+<p>光看代码容易觉得绕，我直接搭了个中间人环境验证。</p>
+
+<p>实验在 Linux 容器里跑：把一张自建的 <code class="language-plaintext highlighter-rouge">Lab Public Root CA</code> 装进系统信任库。</p>
+
+<p>再用它分别签 <code class="language-plaintext highlighter-rouge">db.corp.example</code>（真库）和 <code class="language-plaintext highlighter-rouge">attacker.example</code>（伪造端）两张证书，模拟「公开 CA 给攻击者签了张合法证书」。</p>
+
+<p>接着用 <code class="language-plaintext highlighter-rouge">/etc/hosts</code> 把 <code class="language-plaintext highlighter-rouge">db.corp.example</code> 指向本机，起一个假 PostgreSQL 服务端，应答 SSLRequest 后完成 TLS 握手，随后发 <code class="language-plaintext highlighter-rouge">AuthenticationCleartextPassword</code> 索要密码。</p>
+
+<p>客户端用 <code class="language-plaintext highlighter-rouge">PGPASSWORD</code> 传合成口令，避免把凭据写进 DSN。</p>
+
+<p>怎么确认它不只是握手成功，而是连密码都交了出去？</p>
+
+<p><img src="/imgs/202612/2026-12-29-pgx-5-14-verify-ca-hostname-skip-diagram-1.png" alt="验证证书链与主机名的三条路径" /></p>
+
+<p>伪造端捕获密码的核心就几行：</p>
+
+<div class="language-go highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+</pre></td><td class="rouge-code"><pre><span class="n">be</span><span class="o">.</span><span class="n">Send</span><span class="p">(</span><span class="o">&amp;</span><span class="n">pgproto3</span><span class="o">.</span><span class="n">AuthenticationCleartextPassword</span><span class="p">{})</span>
+<span class="n">be</span><span class="o">.</span><span class="n">Flush</span><span class="p">()</span>
+<span class="n">be</span><span class="o">.</span><span class="n">SetAuthType</span><span class="p">(</span><span class="n">pgproto3</span><span class="o">.</span><span class="n">AuthTypeCleartextPassword</span><span class="p">)</span>
+<span class="n">msg</span><span class="p">,</span> <span class="n">_</span> <span class="o">:=</span> <span class="n">be</span><span class="o">.</span><span class="n">Receive</span><span class="p">()</span>
+<span class="n">log</span><span class="o">.</span><span class="n">Printf</span><span class="p">(</span><span class="s">"CAPTURED user=%q password=%q"</span><span class="p">,</span>
+    <span class="n">params</span><span class="p">[</span><span class="s">"user"</span><span class="p">],</span> <span class="n">msg</span><span class="o">.</span><span class="p">(</span><span class="o">*</span><span class="n">pgproto3</span><span class="o">.</span><span class="n">PasswordMessage</span><span class="p">)</span><span class="o">.</span><span class="n">Password</span><span class="p">)</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>同一套环境、同一张伪造证书，切换 pgx 版本和连接参数跑了五组。结果如下（合成口令记为 <code class="language-plaintext highlighter-rouge">CanaryPass123</code>）：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>连接参数</th>
+      <th>v5.13.0</th>
+      <th>v5.14.0</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>verify-ca（无根证书）</td>
+      <td>握手通过，密码被捕获</td>
+      <td>报主机名不匹配</td>
+    </tr>
+    <tr>
+      <td>verify-full</td>
+      <td>报主机名不匹配</td>
+      <td>报主机名不匹配</td>
+    </tr>
+    <tr>
+      <td>verify-ca&amp;sslrootcert=system</td>
+      <td>报主机名不匹配</td>
+      <td>报主机名不匹配</td>
+    </tr>
+    <tr>
+      <td>verify-ca&amp;sslrootcert=ca.crt</td>
+      <td>握手通过</td>
+      <td>握手通过</td>
+    </tr>
+    <tr>
+      <td>verify-full&amp;sslrootcert=ca.crt</td>
+      <td>报主机名不匹配</td>
+      <td>报主机名不匹配</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>v5.13.0 的伪造端日志里，TLS 握手行是 <code class="language-plaintext highlighter-rouge">sni=db.corp.example, cert=attacker.example</code>。</p>
+
+<p>下一行紧跟着 <code class="language-plaintext highlighter-rouge">CAPTURED user="app" database="appdb" password="CanaryPass123"</code>。</p>
+
+<p>客户端直到伪造端主动断开才报 <code class="language-plaintext highlighter-rouge">FATAL: probe stop after capture</code>，握手阶段没有任何异常。</p>
+
+<p>那换成 <code class="language-plaintext highlighter-rouge">verify-full</code> 呢？同样一张证书立刻被拒。</p>
+
+<p>报错是 <code class="language-plaintext highlighter-rouge">x509: certificate is valid for attacker.example, not db.corp.example</code>，密码压根没发出去。</p>
+
+<h2 id="5140-改的是主机名校验">5.14.0 改的是主机名校验</h2>
+
+<p>这事由上游公告 GHSA-w722-7wvf-5whx 在 2026 年 12 月 25 日披露，同日发布 v5.14.0；次日 VulnCheck 分配 CVE-2026-160082。</p>
+
+<p>上游自评 CVSS 3.1 为 7.4（High），VulnCheck 按 CVSS 4.0 评 9.1，两个分数口径不同，别混着引用。</p>
+
+<p>受影响范围是 <code class="language-plaintext highlighter-rouge">github.com/jackc/pgx/v5</code> v5.0.0 至 v5.13.0。上游说同一段代码也存在于 pgx v4 依赖的 <code class="language-plaintext highlighter-rouge">pgconn</code>，但没测 v4。</p>
+
+<p>公告的「建议修复」写的是：没有根证书时直接报错，跟 libpq 对齐。5.14.0 实际选了什么办法？</p>
+
+<p>提交 <code class="language-plaintext highlighter-rouge">a36ab5c8</code> 没报错，而是补上了主机名校验，无根证书时等价于自动升级成 <code class="language-plaintext highlighter-rouge">verify-full</code>：</p>
+
+<div class="language-go highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+</pre></td><td class="rouge-code"><pre><span class="k">if</span> <span class="n">opts</span><span class="o">.</span><span class="n">Roots</span> <span class="o">==</span> <span class="no">nil</span> <span class="p">{</span>
+    <span class="n">opts</span><span class="o">.</span><span class="n">DNSName</span> <span class="o">=</span> <span class="n">tlsConfig</span><span class="o">.</span><span class="n">ServerName</span>
+    <span class="k">if</span> <span class="n">opts</span><span class="o">.</span><span class="n">DNSName</span> <span class="o">==</span> <span class="s">""</span> <span class="p">{</span>
+        <span class="n">opts</span><span class="o">.</span><span class="n">DNSName</span> <span class="o">=</span> <span class="n">host</span>
+    <span class="p">}</span>
+<span class="p">}</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我实测到的报错也印证了这一点，开头是 <code class="language-plaintext highlighter-rouge">sslmode=verify-ca without a root certificate uses the system roots and verifies the host name</code>。</p>
+
+<p>后面跟着 <code class="language-plaintext highlighter-rouge">x509: certificate is valid for attacker.example, not db.corp.example</code>。</p>
+
+<p>这里有个代价：原先靠系统根证书、且服务器证书主机名与连接地址不一致的存量连接，升级到 5.14.0 会直接连不上。</p>
+
+<p>CHANGELOG 也写明了这点，需要显式配置服务端根证书才能保留旧的 <code class="language-plaintext highlighter-rouge">verify-ca</code> 行为。</p>
+
+<h2 id="配上根证书就没事了吗">配上根证书，就没事了吗</h2>
+
+<p>看上面那张结果表，第四行可能让人皱眉：配了 <code class="language-plaintext highlighter-rouge">sslrootcert=ca.crt</code> 之后，<code class="language-plaintext highlighter-rouge">verify-ca</code> 在两个版本里都放过了 <code class="language-plaintext highlighter-rouge">attacker.example</code> 证书。</p>
+
+<p>那为什么补了根证书还能连上假库？</p>
+
+<p>这不是漏洞没修完，而是 <code class="language-plaintext highlighter-rouge">verify-ca</code> 的定义本来就不验主机名。配根证书改变的是<strong>信任范围</strong>：从「系统信任的几百个公开 CA」收窄到「你明确放进去的这一个 CA」。</p>
+
+<p>我的实验里故意让同一个 CA 签了伪造端证书，才复现出放行；真实环境若用私有 CA 且只给自家数据库签发证书，攻击者拿不到这个 CA 的签名，链路就断了。</p>
+
+<p>反过来，把 <code class="language-plaintext highlighter-rouge">sslrootcert</code> 指到系统的 <code class="language-plaintext highlighter-rouge">ca-certificates.crt</code>，或者只写 <code class="language-plaintext highlighter-rouge">verify-ca</code> 指望它自动变安全，都没有真正收窄信任范围。</p>
+
+<p>跨语言也有同样的坑。PostgreSQL 官方 JDBC 驱动的 <code class="language-plaintext highlighter-rouge">sslmode</code> 默认 <code class="language-plaintext highlighter-rouge">prefer</code>，不做证书和主机名校验；<code class="language-plaintext highlighter-rouge">verify-ca</code> 同样只验链，<code class="language-plaintext highlighter-rouge">verify-full</code> 才验主机名，而 <code class="language-plaintext highlighter-rouge">ssl=true</code> 等价于 <code class="language-plaintext highlighter-rouge">verify-full</code>。</p>
+
+<p>Go 侧养成的 <code class="language-plaintext highlighter-rouge">verify-ca</code> 习惯别直接搬到 Java 连接串里。</p>
+
+<p>还有个常被提起的兜底：<code class="language-plaintext highlighter-rouge">require_auth=scram-sha-256</code> 配合 <code class="language-plaintext highlighter-rouge">channel_binding=require</code> 能挡住明文密码捕获，因为 SCRAM 通道绑定把认证绑到了 TLS 通道上。</p>
+
+<p>但上游公告说得很清楚，它挡不住中间人冒充数据库继续读写会话。伪造端仍可转发认证、查看或篡改查询结果。</p>
+
+<h2 id="现在该核对哪几处">现在该核对哪几处</h2>
+
+<p><img src="/imgs/202612/2026-12-29-pgx-5-14-verify-ca-hostname-skip-infographic-2.jpg" alt="数据库 TLS 连接串自查清单" /></p>
+
+<p>现在该核对哪几处？把动作落到具体位置，就三条：</p>
+
+<p>第一，全仓搜 <code class="language-plaintext highlighter-rouge">sslmode=verify-ca</code>，看有没有同时配 <code class="language-plaintext highlighter-rouge">sslrootcert</code>、<code class="language-plaintext highlighter-rouge">PGSSLROOTCERT</code> 或 <code class="language-plaintext highlighter-rouge">~/.postgresql/root.crt</code>。三者皆空的就是这次的受影响配置。</p>
+
+<p>第二，能升 <code class="language-plaintext highlighter-rouge">github.com/jackc/pgx/v5</code> 到 5.14.0 就升。这个版本还一并修了简单协议下的 SQL 注入（GHSA-xj8m-whmx-jxhc）和 <code class="language-plaintext highlighter-rouge">CopyFrom</code> 的 int32 长度截断（GHSA-6h54-xp68-7vc5），不只这一处 TLS 问题。</p>
+
+<p>第三，连接串尽量写 <code class="language-plaintext highlighter-rouge">sslmode=verify-full</code>，或者用私有 CA 签发数据库证书并显式配 <code class="language-plaintext highlighter-rouge">sslrootcert</code>；同时核对证书 SAN 里是否包含连接地址。升级后如果连不上，先看报错里是不是主机名对不上，别急着退回 <code class="language-plaintext highlighter-rouge">require</code>。</p>
+
+<p>回头看，这类问题最难防的地方不在密码学，而在「安全参数被静默降级」：名字叫 <code class="language-plaintext highlighter-rouge">verify-ca</code>，实际退化成「拿系统信任库验了个链」。把默认值和回落路径写进测试，比事后追 CVE 省力得多。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://github.com/jackc/pgx/security/advisories/GHSA-w722-7wvf-5whx">GHSA-w722-7wvf-5whx：sslmode=verify-ca without a root certificate file accepts any publicly trusted certificate for any host name</a></li>
+  <li><a href="https://github.com/jackc/pgx/commit/a36ab5c8e14b78c4b63a4c43a560de7733415504">pgx 修复提交 a36ab5c8：pgconn: verify the host name for verify-ca without a root certificate</a></li>
+  <li><a href="https://www.vulncheck.com/advisories/jackc-pgx-5-0-0-before-5-14-0-improper-certificate-host-validation-via-sslmode-verify-ca">VulnCheck：CVE-2026-160082</a></li>
+  <li><a href="https://github.com/jackc/pgx/releases/tag/v5.14.0">pgx v5.14.0 Release Notes</a></li>
+  <li><a href="https://jdbc.postgresql.org/documentation/use/">pgJDBC Documentation: Initializing the Driver（SSL 参数表）</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="数据库" /><category term="安全" /><category term="pgx" /><category term="PostgreSQL" /><category term="TLS" /><category term="证书校验" /><category term="CVE-2026-160082" /><summary type="html"><![CDATA[摘要：pgx 的 sslmode=verify-ca 没配根证书时，会拿系统根证书验链却跳过主机名校验，伪造服务器能骗走明文密码。本地对照 v5.13.0 与 v5.14.0 五种配置，给出该改的连接串与升级边界。]]></summary></entry><entry><title type="html">Git 2.98 新开关：推送省了 18%</title><link href="https://tangyuewei.com/posts/git-2-98-connectivity-check/" rel="alternate" type="text/html" title="Git 2.98 新开关：推送省了 18%" /><published>2026-12-26T11:33:26+08:00</published><updated>2026-12-26T11:33:26+08:00</updated><id>https://tangyuewei.com/posts/git-2-98-connectivity-check</id><content type="html" xml:base="https://tangyuewei.com/posts/git-2-98-connectivity-check/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Git 2.98 新增 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code>，把推送前的连通性检查换成增量比对。我编译实测，20 万文件仓库的推送从 217ms 降到 178ms，并复现了 Git 3.0 预告的变更。</p>
+</blockquote>
+
+<p>12 月 21 日，Git 2.98.0 发布。版本号从 2.56.1 直接跳到 2.98。这不是笔误，是项目组故意的信号：Git 3.0 就在后面。</p>
+
+<p>3.0 会改三处默认值，新建仓库默认用 SHA-256 算对象 ID、默认用 reftable 存引用、从源码构建需要 Rust 工具链。</p>
+
+<p>官方博客把话撂在这儿了，工具维护者该开始测兼容性。</p>
+
+<p>但真正让日常开发有感觉的是这次的新开关 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code>。</p>
+
+<p>它管的是推送时服务端那一步“连通性检查”——确认这次送来的对象没缺、没断链。</p>
+
+<p>以前这步要把整棵目录树扫一遍，现在可以只比对变化的部分。</p>
+
+<p>我用一个 macOS Intel 机器实测了这套东西。结论先给：单文件改动推送到 20 万文件的仓库，中位耗时从 217ms 降到 178ms，省了约 18%。</p>
+
+<p>GitHub 官方在 11 个大型单体仓库上报告的数字是检查 CPU 下降 68% 到 98%。量级不可比，我的合成仓库和他们的真实单体不是一个规模，但方向一致。</p>
+
+<p><img src="/imgs/202612/2026-12-26-git-2-98-connectivity-check-diagram-1.png" alt="全量扫描与增量比对的遍历路径对照" /></p>
+
+<p>先说清这个检查在查什么。服务端接收一次推送时，会把新对象先放进一个隔离目录，等连通性检查和 <code class="language-plaintext highlighter-rouge">pre-receive</code> 钩子都通过了，才真正并进仓库。</p>
+
+<p>这道检查要回答的是：这次送来的提交，所能到达的每一个对象，是不是都齐了。</p>
+
+<p>旧做法是“全量扫描”。Git 从边界提交开始，把整棵目录树走一遍，逐个确认对象存在。</p>
+
+<p>仓库里有几十万个文件时，哪怕你这次只改了两个文件，它也要把那些没动过的目录重新读一遍。</p>
+
+<p>成本跟仓库规模成正比，而不是跟这次推送的规模成正比。这才是大仓库推送慢的真正原因。</p>
+
+<p>新做法叫“增量比对”。Git 从最旧的待检查提交往前推，把每个提交的顶层目录树跟它父提交的树比一遍。</p>
+
+<p>只有对象 ID 变了的条目才深入下去，一个没动过的大子目录只比一次。那么问题来了：凭什么父提交的那棵树就可以当基准，不也得好几棵一起比？</p>
+
+<p>我在源码里确认了这个机制。<code class="language-plaintext highlighter-rouge">tree-verify.c</code> 里的 <code class="language-plaintext highlighter-rouge">verify_tree()</code> 会先加载当前树，然后拿父提交的那棵树当“可信基线”扫一遍。</p>
+
+<p>命中的条目直接从待查列表里划掉，剩下的才逐个验证。</p>
+
+<p>父提交的树之所以可信，是因为祖先一定先于后代被验证过。</p>
+
+<p>这段逻辑只在新版本里存在。我拿本机 Homebrew 的 2.56.1 试过同一个命令，它连 <code class="language-plaintext highlighter-rouge">--connectivity-check</code> 这个选项都不认，直接报错退出。</p>
+
+<h2 id="开关怎么开值怎么选">开关怎么开，值怎么选</h2>
+
+<p>配置项在服务端仓库上，叫 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code>，三个取值：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre><span class="c"># 服务端裸库上执行</span>
+git <span class="nt">--git-dir</span><span class="o">=</span>/path/to/repo.git config transfer.connectivityCheck auto
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p><code class="language-plaintext highlighter-rouge">full</code> 是默认行为，也就是老的全量扫描。<code class="language-plaintext highlighter-rouge">incremental</code> 强制走增量比对。</p>
+
+<p><code class="language-plaintext highlighter-rouge">auto</code> 让 Git 自己判断，规则是：待检查的提交数不超过 1000 个走增量，超过就退回全量。也可以写成 <code class="language-plaintext highlighter-rouge">auto=500</code> 自己定阈值。</p>
+
+<p>为什么要有 <code class="language-plaintext highlighter-rouge">auto</code> 这个选项？因为增量比对是逐个提交进行的。</p>
+
+<p>一批提交如果很多，每个都要单独比对一次，反而可能比一次性全量扫描更慢。GitHub 官方博客里也是这么说的。</p>
+
+<p>这个 1000 的阈值具体是怎么算的？是数待检查的提交个数，还是数别的什么？我把这个阈值实测了一遍。</p>
+
+<p>构造两条分支，一条 999 个提交，一条 1001 个提交，分别推到全新的服务端裸库，同时开 <code class="language-plaintext highlighter-rouge">GIT_TRACE2_PERF</code> 记录服务端实际走了哪条路径：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>推送的提交数</th>
+      <th>auto 实际走的路径</th>
+      <th>增量比对加载的树</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>999</td>
+      <td>增量</td>
+      <td>2998 棵</td>
+    </tr>
+    <tr>
+      <td>1001</td>
+      <td>全量（回退）</td>
+      <td>不适用</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>999 和 1001 之间就是那条线，跟源码里写的 1000 完全对上。</p>
+
+<h2 id="20-万文件仓库上的实测">20 万文件仓库上的实测</h2>
+
+<p>先说实验怎么搭的，因为这决定了数字能信几分。</p>
+
+<p>我用 <code class="language-plaintext highlighter-rouge">git fast-import</code> 造了一个合成仓库：200 个目录，每个目录 1000 个文件，一共 20 万个文件。</p>
+
+<p>这个形状是照着 GitHub 官方博客里那组基准数据对齐的，他们用的是 20 万文件、200 目录。一份初始提交把所有文件放进去，之后每次只改其中一个文件。</p>
+
+<p>关键的一步是推送方式。这里有个坑，我一开始也踩了。</p>
+
+<p>用本地路径推送，比如 <code class="language-plaintext highlighter-rouge">git push /path/to/repo.git</code>，走的是 Git 的本地传输优化，根本不经过 <code class="language-plaintext highlighter-rouge">receive-pack</code>，连通性检查压根不会执行。</p>
+
+<p>我第一次用这个方式测，full 和 incremental 跑出来都是 0.26 秒左右，看着没差别，差一点就把这个选题毙了。</p>
+
+<p>换成 <code class="language-plaintext highlighter-rouge">file://</code> 协议才会强制走标准传输，服务端才会真的调起 <code class="language-plaintext highlighter-rouge">git-receive-pack</code>。</p>
+
+<p>不过还有第二个坑：<code class="language-plaintext highlighter-rouge">file://</code> 传输时，服务端跑的是 <code class="language-plaintext highlighter-rouge">PATH</code> 里找到的 <code class="language-plaintext highlighter-rouge">git-receive-pack</code>。</p>
+
+<p>我第一次测的时候，服务端实际执行的是 macOS 自带的 2.50.1。它不认识 <code class="language-plaintext highlighter-rouge">--connectivity-check</code> 这个参数，整个增量路径根本没跑起来。</p>
+
+<p>所以必须把新版本放到 <code class="language-plaintext highlighter-rouge">PATH</code> 前面。用 <code class="language-plaintext highlighter-rouge">GIT_TRACE2_PERF</code> 可以确认服务端跑的到底是哪一版：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre>| d1 | main | version | 2.98.0
+| d1 | main | cmd_name | receive-pack (push/receive-pack)
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>改对之后，五轮交错测试，每轮推一个只改了一行的提交：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>模式</th>
+      <th>五轮耗时（秒）</th>
+      <th>中位数</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>full</td>
+      <td>0.213 / 0.217 / 0.206 / 0.242 / 0.244</td>
+      <td>0.217</td>
+    </tr>
+    <tr>
+      <td>incremental</td>
+      <td>0.172 / 0.172 / 0.178 / 0.193 / 0.195</td>
+      <td>0.178</td>
+    </tr>
+    <tr>
+      <td>auto</td>
+      <td>0.172 / 0.171 / 0.180 / 0.199 / 0.186</td>
+      <td>0.180</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>增量比全量快了约 18%。<code class="language-plaintext highlighter-rouge">auto</code> 在这个场景下选的就是增量，数字跟手动指定增量基本一致。</p>
+
+<p>再看服务端内部到底干了多少活。trace2 里有一行埋点专门记录增量比对加载了多少棵树、检查了多少个 blob：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre>| tree-verify.c:427 | data | connectivity | trees_loaded:4
+| tree-verify.c:429 | data | connectivity | blobs_checked:1
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>改一个文件，服务端只加载了 4 棵树、检查了 1 个 blob。全量模式下这两行埋点根本不出现，因为走的是另一条代码路径。</p>
+
+<p>这个 4 棵树能对上：根目录树、变了的那一层 <code class="language-plaintext highlighter-rouge">d000</code>、目录里的那一项，加上作为可信基线的父提交树。</p>
+
+<p><img src="/imgs/202612/2026-12-26-git-2-98-connectivity-check-infographic-1.jpg" alt="两种查法的差别要点" /></p>
+
+<h2 id="但是你可能改不动它">但是，你可能改不动它</h2>
+
+<p>上面所有收益，都建立在“你能改服务端配置”这个前提上。</p>
+
+<p>那托管平台用的是什么策略？自己搭的服务端能不能照抄？</p>
+
+<p>如果你用的是 GitHub、GitLab 这种托管平台，服务端的配置不由你决定。</p>
+
+<p>GitHub 已经在自己的 Git 构建里用 <code class="language-plaintext highlighter-rouge">auto</code> 模式跑了这套补丁。</p>
+
+<p>公开数据是：11 个大型单体仓库的检查 CPU 下降 68% 到 98%，其中几个仓库处理推送的中位时间少了 1.5 到 3.3 秒。全站这项检查的 p95 从 147 毫秒降到 58 毫秒。</p>
+
+<p>注意这是 GitHub 自己部署的数据，不是独立基准。托管平台会不定期调整策略，你不能假设某个时刻的状态。</p>
+
+<p>自己搭的 GitLab、Gitea、或者裸 Git 服务端，那 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck</code> 就在你手里。</p>
+
+<p>改之前建议先在压测环境量一量自己仓库的收益。我这份数据是在合成的、树结构很规整的仓库上跑出来的，你的仓库如果是那种目录层级深、单目录文件少的形状，比例会不一样。</p>
+
+<p>还有个边界要交代清楚：clone、往空仓库推送、以及带 <code class="language-plaintext highlighter-rouge">--depth</code>、<code class="language-plaintext highlighter-rouge">--deepen</code> 这类参数设置新浅边界的 fetch，永远走全量检查。</p>
+
+<p>浅克隆没有“已有的可信边界”，增量比对没有可以拿来比对的父提交树。官方文档里写明了这一点，源码里 <code class="language-plaintext highlighter-rouge">is_deepening_fetch</code> 这个判断也是这么写的。</p>
+
+<h2 id="git-30-的三处默认值变更">Git 3.0 的三处默认值变更</h2>
+
+<p>说回开头那三件事。既然版本号跳了号，说明这些是要来的。</p>
+
+<p><strong>SHA-256 成为新仓库默认的对象 ID。</strong> 现在就可以测：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>git init <span class="nt">--object-format</span><span class="o">=</span>sha256
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我建了一个这样的仓库，提交之后对象 ID 长度是 64 位十六进制，不是传统的 40 位。</p>
+
+<p>我原以为老版本 Git 读不了这种仓库，拿 2.56.1 试了一下却发现不是问题，<code class="language-plaintext highlighter-rouge">git log</code> 和 <code class="language-plaintext highlighter-rouge">git ls-tree</code> 都正常。</p>
+
+<p>也就是说这层兼容性顾虑没有想象中那么严重，主要风险落在那些硬编码了 40 位长度的工具上。</p>
+
+<p>想查一个远端用的什么格式，2.98 加了个新命令：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>git ls-remote <span class="nt">--show-object-format</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>这个选项的价值在于处理空远端。远端一个引用都没有的时候，普通 <code class="language-plaintext highlighter-rouge">ls-remote</code> 输出是空的。</p>
+
+<p>你没法从对象 ID 的长度推断出它用的什么哈希，没有 ID 可看。新命令直接问远端要答案。</p>
+
+<p>我对空的 SHA-1 和 SHA-256 裸库各跑了一次，输出分别是 <code class="language-plaintext highlighter-rouge">object-format: sha1</code> 和 <code class="language-plaintext highlighter-rouge">object-format: sha256</code>。2.56.1 不支持这个选项。</p>
+
+<p><strong>reftable 成为新仓库默认的引用存储。</strong> 现在也能测：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>git init <span class="nt">--ref-format</span><span class="o">=</span>reftable
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>reftable 把引用存成二进制表文件，不再是 <code class="language-plaintext highlighter-rouge">.git/refs/</code> 目录下一堆松散文件。这对直接读 <code class="language-plaintext highlighter-rouge">.git/refs/</code> 的第三方工具是破坏性变更，那些工具得改。</p>
+
+<p>2.56.1 支持这个选项，我建出来的仓库里能看到 <code class="language-plaintext highlighter-rouge">reftable/</code> 目录。</p>
+
+<p><strong>从源码构建需要 Rust。</strong> 这条影响的是构建环境，不是仓库内容。</p>
+
+<p>2.98.0 的源码里已经有一批 Rust 文件了，编译日志里能看到 <code class="language-plaintext highlighter-rouge">CARGO target/release/libgitcore.a</code> 这一行。</p>
+
+<p>但目前还能绕过去：</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+</pre></td><td class="rouge-code"><pre>make <span class="nv">NO_RUST</span><span class="o">=</span>1
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>我实测过，这条命令能编出一个正常的 2.98.0 二进制。Git 3.0 才把这个后门关掉。</p>
+
+<h2 id="我建议你现在做什么">我建议你现在做什么</h2>
+
+<p>三件事，按优先级排。</p>
+
+<p>第一，如果你自己管着 Git 服务端，在压测环境量一量 <code class="language-plaintext highlighter-rouge">transfer.connectivityCheck auto</code> 的收益，然后把配置改过去。</p>
+
+<p>这是当下就有回报的改动，成本就是改一行配置。</p>
+
+<p>第二，扫一遍你的工具链里有没有直接读 <code class="language-plaintext highlighter-rouge">.git/refs/</code> 的脚本或工具。</p>
+
+<p>有的话现在改成用 <code class="language-plaintext highlighter-rouge">git for-each-ref</code> 之类的命令接口，别等 3.0 发布后在 CI 里炸。</p>
+
+<p>第三，如果你维护的是基于 SHA-1 的第三方库或者插件，用 <code class="language-plaintext highlighter-rouge">git init --object-format=sha256</code> 建个测试仓库跑一遍你的流程。</p>
+
+<p>现在测的成本是几分钟，3.0 发布后再测就是线上事故了。</p>
+
+<p>那什么时候动手最合适？Git 3.0 的具体日期官方还没定。</p>
+
+<p>发布计划是 2.99.0 之后再分两条线走：<code class="language-plaintext highlighter-rouge">3.0.0</code> 带新默认值，<code class="language-plaintext highlighter-rouge">2.99.1</code> 保留旧默认值。想稳妥过渡的团队可以先跟 <code class="language-plaintext highlighter-rouge">2.99.1</code> 那条线。</p>
+
+<hr />
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>Git 官方发布公告 [ANNOUNCE] Git v2.98.0（Junio C Hamano，2026-12-21）</li>
+  <li>GitHub Blog《Highlights from Git 2.98》（Elijah Newren，含官方基准数据与 Git 3.0 计划）</li>
+  <li>Git 源码 <code class="language-plaintext highlighter-rouge">tree-verify.c</code>（增量连通性检查实现）与 <code class="language-plaintext highlighter-rouge">builtin/rev-list.c</code>（auto 模式分派逻辑）</li>
+  <li>Git 官方文档 <code class="language-plaintext highlighter-rouge">git-receive-pack</code> 与 <code class="language-plaintext highlighter-rouge">git-ls-remote</code></li>
+  <li>本地实测：macOS Intel，Git 2.98.0 源码自编译（含 <code class="language-plaintext highlighter-rouge">NO_RUST=1</code> 对照）与 2.56.1、2.50.1 版本对照</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="Git" /><category term="Git 2.98" /><category term="connectivityCheck" /><category term="版本控制" /><category term="性能优化" /><summary type="html"><![CDATA[摘要：Git 2.98 新增 transfer.connectivityCheck，把推送前的连通性检查换成增量比对。我编译实测，20 万文件仓库的推送从 217ms 降到 178ms，并复现了 Git 3.0 预告的变更。]]></summary></entry><entry><title type="html">Rust 1.101：单函数优化别用反了</title><link href="https://tangyuewei.com/posts/rust-1-101-optimize-attribute/" rel="alternate" type="text/html" title="Rust 1.101：单函数优化别用反了" /><published>2026-12-25T10:27:00+08:00</published><updated>2026-12-25T10:27:00+08:00</updated><id>https://tangyuewei.com/posts/rust-1-101-optimize-attribute</id><content type="html" xml:base="https://tangyuewei.com/posts/rust-1-101-optimize-attribute/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Rust 1.101 把函数级优化属性转正了。本机实测：O3 下给函数标 size，只省 23 字节，耗时从 306 微秒涨到 711 微秒；反过来在 opt-level=z 里给热点函数标 speed，才划算。</p>
+</blockquote>
+
+<p>Rust 1.101.0 在 12 月 24 日发布，给函数级优化属性转了正。</p>
+
+<p>可选的有三个：<code class="language-plaintext highlighter-rouge">#[optimize(size)]</code>、<code class="language-plaintext highlighter-rouge">#[optimize(speed)]</code>、<code class="language-plaintext highlighter-rouge">#[optimize(none)]</code>。</p>
+
+<p>写上去，某个函数就能单独换一档优化策略，不再跟着整个 crate 的 <code class="language-plaintext highlighter-rouge">opt-level</code> 走。</p>
+
+<p>我在本机拿 1.100.1 和 1.101.0 各试了一遍。</p>
+
+<p>同一个函数加上 <code class="language-plaintext highlighter-rouge">#[optimize(size)]</code>，符号从 144 字节缩到 121 字节，只省 23 字节，单次调用耗时却从 306 微秒涨到 711 微秒。</p>
+
+<p>省 23 字节，慢 2.3 倍。要是这个函数躺在请求路径上，这笔买卖亏大了。那它到底该怎么用？</p>
+
+<h2 id="11001-直接不让编">1.100.1 直接不让编</h2>
+
+<p>在 1.100.1 上写这三个属性，编译器当场拦下来：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+</pre></td><td class="rouge-code"><pre>error[E0658]: the `optimize` attribute is an experimental feature
+  --&gt; src/main.rs:30:13
+   |
+30 | score_fn!(#[optimize(size)] score_size);
+   |             ^^^^^^^^
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>报错末尾给了跟踪 issue #54882。升到 1.101.0，同样的代码一次编过。</p>
+
+<p>它管的事不复杂。以前优化档位只能整个 crate 一起设：<code class="language-plaintext highlighter-rouge">opt-level</code> 填 2、3 求快，填 <code class="language-plaintext highlighter-rouge">s</code>、<code class="language-plaintext highlighter-rouge">z</code> 求小，0 不优化。现在单个函数可以自己标：</p>
+
+<div class="language-rust highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+8
+</pre></td><td class="rouge-code"><pre><span class="nd">#[optimize(size)]</span>   <span class="c1">// 全局求快也按体积优化</span>
+<span class="k">fn</span> <span class="nf">cold_path</span><span class="p">()</span> <span class="p">{</span> <span class="cm">/* ... */</span> <span class="p">}</span>
+
+<span class="nd">#[optimize(speed)]</span>  <span class="c1">// 全局求小也按速度优化</span>
+<span class="k">fn</span> <span class="nf">hot_loop</span><span class="p">()</span> <span class="p">{</span> <span class="cm">/* ... */</span> <span class="p">}</span>
+
+<span class="nd">#[optimize(none)]</span>   <span class="c1">// 只让这个函数基本不优化</span>
+<span class="k">fn</span> <span class="nf">debug_me</span><span class="p">()</span> <span class="p">{</span> <span class="cm">/* ... */</span> <span class="p">}</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>官方 release notes 补了两点：<code class="language-plaintext highlighter-rouge">none</code> 近似 <code class="language-plaintext highlighter-rouge">-Copt-level=0</code>；属性标在函数上时，函数体里定义的闭包也跟着走同一档。</p>
+
+<h2 id="四个标记两套全局档位">四个标记，两套全局档位</h2>
+
+<p>文档是文档，实际差多少得自己量。我把四种写法放进同一个 crate 跑了一遍。</p>
+
+<p>测试函数是一个 64KB 输入的哈希循环，带两处分支。</p>
+
+<p>四份副本只差一个 seed 常量，省得 LLVM 把一模一样的函数合并掉；每份都加 <code class="language-plaintext highlighter-rouge">#[inline(never)]</code>，免得被内联后量不到体积。</p>
+
+<p>编译用 rustc 1.101.0（2026-12-22 构建，本机 Intel Mac），全局分别设 <code class="language-plaintext highlighter-rouge">opt-level = 3</code> 和 <code class="language-plaintext highlighter-rouge">opt-level = "z"</code>。</p>
+
+<p>符号字节数用 <code class="language-plaintext highlighter-rouge">go tool nm -size</code> 读，耗时每版采样 6 次、每次 2000 轮调用，取中位数。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>函数标记</th>
+      <th>opt-level = 3</th>
+      <th>opt-level = “z”</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>不加</td>
+      <td>144 B / 306 µs</td>
+      <td>118 B / 715 µs</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">#[optimize(size)]</code></td>
+      <td>121 B / 711 µs</td>
+      <td>121 B / 704 µs</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">#[optimize(speed)]</code></td>
+      <td>144 B / 305 µs</td>
+      <td>144 B / 307 µs</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">#[optimize(none)]</code></td>
+      <td>279 B / 971 µs</td>
+      <td>279 B / 993 µs</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>先看 <code class="language-plaintext highlighter-rouge">opt-level = 3</code> 这列。</p>
+
+<p>不加标记是 144 字节、306 微秒；标 <code class="language-plaintext highlighter-rouge">size</code> 缩到 121 字节，耗时涨到 711 微秒。标 <code class="language-plaintext highlighter-rouge">speed</code> 和不标一模一样；标 <code class="language-plaintext highlighter-rouge">none</code> 涨到 279 字节、971 微秒。</p>
+
+<p>等等，标了 <code class="language-plaintext highlighter-rouge">speed</code> 为什么不快？全局本来就是速度档，再喊一遍加油当然没用。</p>
+
+<p>同理，全局已经是 <code class="language-plaintext highlighter-rouge">z</code> 时，标 <code class="language-plaintext highlighter-rouge">size</code> 也几乎白标：不标 118 字节，标了 121 字节，反而多出 3 字节。</p>
+
+<p>那反过来会怎样？全局 <code class="language-plaintext highlighter-rouge">z</code> 下，不标是 715 微秒；给函数标上 <code class="language-plaintext highlighter-rouge">speed</code>，掉到 307 微秒，快 2.33 倍，代价只是体积从 118 字节涨到 144 字节，多 26 字节。</p>
+
+<p>26 字节换 2.33 倍，和前面 23 字节换 2.32 倍变慢，是同一笔交易的两种算法。差别只在方向：你拿体积换速度，还是拿速度换体积。</p>
+
+<p><code class="language-plaintext highlighter-rouge">none</code> 那一行也别略过。它在 release 构建里一样生效，279 字节、971 微秒，比默认慢 3.17 倍。</p>
+
+<p>这个属性是给单个函数留的后门，用来在 release 里下断点、看变量，别留在请求路径上。</p>
+
+<p>开发构建呢？四个函数停在 449 到 464 字节，几乎没差别。文档里那句「只在开启优化的构建生效」不是客气话，<code class="language-plaintext highlighter-rouge">opt-level = 0</code> 时标了等于没标。</p>
+
+<p><img src="/imgs/202612/2026-12-25-rust-1-101-optimize-attribute-diagram-1.png" alt="四个标记在两套全局档位下的体积与耗时对照" /></p>
+
+<h2 id="别把它当开关">别把它当开关</h2>
+
+<p>官方公告写得很直白：这些属性和大多数优化控制一样，是给编译器的 hint，具体结果不保证。</p>
+
+<p>原话还举了个例子：标 <code class="language-plaintext highlighter-rouge">speed</code> 的函数，有时反而比标 <code class="language-plaintext highlighter-rouge">size</code> 的更小。</p>
+
+<p>我量到的数据对得上这句话。全局 <code class="language-plaintext highlighter-rouge">z</code> 时，标 <code class="language-plaintext highlighter-rouge">size</code> 的 121 字节比不标的 118 字节还大 3 字节。按体积标注，体积反而变大，这算不算说话不算数？</p>
+
+<p>不算。hint 的本义就是照着意图去试，不签合同。</p>
+
+<p>所以别拿 <code class="language-plaintext highlighter-rouge">#[optimize]</code> 去设计代码结构，它更像是给编译器留的备注：这个函数很冷，那个很热。备注管不管用，编完看一眼符号和耗时才知道。</p>
+
+<h2 id="该给谁标先看你在哪一档">该给谁标，先看你在哪一档</h2>
+
+<p>分三种情况看。</p>
+
+<p>全局 2 或 3 时，服务对延迟敏感，可以挑几个确定不热的函数标 <code class="language-plaintext highlighter-rouge">size</code>，比如错误信息格式化、启动时的配置解析。心理预期放低点，这次只省 16%，不是量级变化。</p>
+
+<p>全局 <code class="language-plaintext highlighter-rouge">s</code> 或 <code class="language-plaintext highlighter-rouge">z</code> 时，比如 CLI 工具、WASM 产物、边缘侧程序，去找真正吃时间的 1 到 2 个循环，给它们标 <code class="language-plaintext highlighter-rouge">speed</code>。</p>
+
+<p>多 26 字节换回 2.33 倍，是这三个属性里最值的一档用法。</p>
+
+<p>要在 release 构建里盯某个函数，临时标 <code class="language-plaintext highlighter-rouge">none</code>，查完删掉，别当常驻配置。</p>
+
+<p>还有一条边界得交代：属性改的是函数自己的优化策略，它不会替你选算法。</p>
+
+<p>一个 O(n²) 的循环标上 <code class="language-plaintext highlighter-rouge">speed</code> 还是 O(n²)，只是常数小一点。先确认瓶颈在编译器的取舍上，再动属性。</p>
+
+<p>想自己复核，命令不复杂。给每个变体加 <code class="language-plaintext highlighter-rouge">#[inline(never)]</code>，编完直接查符号：</p>
+
+<div class="language-plaintext highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+</pre></td><td class="rouge-code"><pre>cargo +1.101.0 build --release
+go tool nm -size target/release/optlab | grep score_
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>耗时用 <code class="language-plaintext highlighter-rouge">std::time::Instant</code> 包一层循环就能看出差别，记得把输入喂给 <code class="language-plaintext highlighter-rouge">black_box</code>，不然整个循环可能被优化掉。</p>
+
+<p><img src="/imgs/202612/2026-12-25-rust-1-101-optimize-attribute-infographic-1.jpg" alt="函数级优化标注的三条使用边界" /></p>
+
+<h2 id="回顾">回顾</h2>
+
+<p>回头看，这次实测记住三句话。</p>
+
+<p>Rust 1.101 让单个函数能单独调优化档位，1.100.1 上还报 E0658。</p>
+
+<p>属性只在全局档位和它不同时才有意义：O3 下标 <code class="language-plaintext highlighter-rouge">speed</code>、<code class="language-plaintext highlighter-rouge">z</code> 下标 <code class="language-plaintext highlighter-rouge">size</code>，都是白标。</p>
+
+<p>方向别反：O3 下标 <code class="language-plaintext highlighter-rouge">size</code>，省 23 字节换 2.32 倍变慢；<code class="language-plaintext highlighter-rouge">z</code> 下标 <code class="language-plaintext highlighter-rouge">speed</code>，多 26 字节换 2.33 倍变快。</p>
+
+<p>下次想把哪个函数单独拎出来优化，先问一句：它热不热，全局现在在哪一档？</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/">Announcing Rust 1.101.0</a></li>
+  <li><a href="https://doc.rust-lang.org/stable/releases.html">Rust 1.101.0 release notes</a></li>
+  <li><a href="https://github.com/rust-lang/rust/issues/54882">rust-lang/rust#54882: Tracking issue for the optimize attribute</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="Rust" /><category term="Rust 1.101" /><category term="编译器优化" /><category term="性能调优" /><category term="代码体积" /><summary type="html"><![CDATA[摘要：Rust 1.101 把函数级优化属性转正了。本机实测：O3 下给函数标 size，只省 23 字节，耗时从 306 微秒涨到 711 微秒；反过来在 opt-level=z 里给热点函数标 speed，才划算。]]></summary></entry><entry><title type="html">突发大对象下，JDK 25 慢了 5 倍</title><link href="https://tangyuewei.com/posts/jdk25-gc-heap-thrash/" rel="alternate" type="text/html" title="突发大对象下，JDK 25 慢了 5 倍" /><published>2026-12-24T09:15:00+08:00</published><updated>2026-12-24T09:15:00+08:00</updated><id>https://tangyuewei.com/posts/jdk25-gc-heap-thrash</id><content type="html" xml:base="https://tangyuewei.com/posts/jdk25-gc-heap-thrash/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：同一段代码在 JDK 25 上慢 5 倍，GC 暂停却几乎没变。本机交错实测 21、25、26，定位到堆在 247M 与 3959M 间反复扩缩，并给出三条能立刻用的参数和修复进度。</p>
+</blockquote>
+
+<p>你在把服务从 JDK 21 升到 25 LTS。压测跑完，吞吐掉了，第一反应是 GC 又拖慢了。</p>
+
+<p>翻 GC 日志却怪得很：每次暂停还是一毫秒上下，Full GC 次数甚至比 21 少。时间没花在 STW 上，那去了哪里？</p>
+
+<p>我用 OpenJDK 官方 issue 里的复现程序，在本机交错跑了三个版本。</p>
+
+<p>21.0.13.1、25.0.5.1、26.0.2.1 的中位耗时分别是 1.822 秒、9.751 秒、1.670 秒。JDK 25 慢了 5.35 倍，多出来的几乎全是 sys 时间。</p>
+
+<h2 id="慢的不是-gc-停顿">慢的不是 GC 停顿</h2>
+
+<p>先把账摊开。三组命令完全一样：</p>
+
+<p><code class="language-plaintext highlighter-rouge">-Xms256m -Xmx4g -XX:+UseSerialGC -XX:ActiveProcessorCount=3</code></p>
+
+<p>负载跑 600 轮哈希扩容，每轮分配约 132MB 随即死亡的大对象，每 100 轮调一次 <code class="language-plaintext highlighter-rouge">System.gc()</code>。每组交错跑 5 轮取中位数。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>版本</th>
+      <th>中位耗时</th>
+      <th>sys 时间</th>
+      <th>堆容量</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>21.0.13.1</td>
+      <td>1.822 s</td>
+      <td>0.02 s</td>
+      <td>247M 恒定</td>
+    </tr>
+    <tr>
+      <td>25.0.5.1+2</td>
+      <td>9.751 s</td>
+      <td>4.70 s</td>
+      <td>247M–3959M</td>
+    </tr>
+    <tr>
+      <td>26.0.2.1</td>
+      <td>1.670 s</td>
+      <td>0.06 s</td>
+      <td>247M–633M</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>GC 次数也值得看一眼：21 是 264 次 Young、270 次 Full，25 只剩 172 次 Young、13 次 Full，26 是 266 次 Young、6 次 Full。慢的版本 Full GC 反而最少。</p>
+
+<p>这些数是本机 Intel Mac 上的结果，和 issue 里的 Ubuntu、macOS 数字不完全相同。报告里 21 是 515ms、25 是 1248ms、26 是 435ms，差了 2.4 倍。</p>
+
+<p>机器不同，绝对耗时不能横比。堆容量跳变和 GC 次数却几乎一一对上。</p>
+
+<p>GC 停顿没变，为什么整个程序慢了这么多？sys 时间从 0.02 秒涨到 4.70 秒，page reclaims 从 4.3 万涨到 505 万。</p>
+
+<p>JDK 25 每轮都在跟操作系统要新的物理页，内核忙着提交和清零内存。</p>
+
+<p><code class="language-plaintext highlighter-rouge">Pause Full</code> 的单次耗时没变，官方报告的合计停顿是 171ms → 181ms。你盯着暂停时间调优，自然找不到线索。</p>
+
+<p><img src="/imgs/202612/2026-12-24-jdk25-gc-heap-thrash-diagram-1.png" alt="三版本堆容量变化对照" /></p>
+
+<h2 id="堆为什么来回扩缩">堆为什么来回扩缩</h2>
+
+<p>根子在 Serial GC 从 JDK 23 开始改的堆组织与自适应伸缩策略，JDK-8399608 的标题就写明了「因内存抖动导致约 3 倍墙钟时间回归」。</p>
+
+<p>那段负载每次 rehash 会造一个 128MB 数组加一个 4MB 数组。</p>
+
+<p>对象太大进不了 TLAB，直接落在老年代。老年代不够，堆就按 128MB 一档往上扩，从 247M 一路顶到 3959M。</p>
+
+<p>每 100 轮有一次 <code class="language-plaintext highlighter-rouge">System.gc()</code>。Full GC 结束时存活对象只有 1MB 左右。</p>
+
+<p><code class="language-plaintext highlighter-rouge">MaxHeapFreeRatio</code> 默认 70，策略便把堆缩回 <code class="language-plaintext highlighter-rouge">-Xms</code> 的 247M。下一波 132MB 突发分配来了，再从头扩一遍。</p>
+
+<p>为什么 JDK 21 没这现象？21 的堆容量钉在 247M，大对象直接走 Full GC 的路子，两代都不必反复改尺寸。</p>
+
+<p>JDK 26 则允许 eden 扩张，让这批短命大对象在年轻代里死掉，峰值只到 633M。</p>
+
+<p>PR #34434 把机制拆得更细。扩容时没预留这一次待分配对象所需的老年代空间，于是「先缩、马上再扩」。</p>
+
+<p><code class="language-plaintext highlighter-rouge">satisfy_failed_allocation()</code> 还会激进地把 eden 扩到刚好塞下大对象，紧接着一次年轻 GC 又把它晋升到老年代，连带老年代继续扩。</p>
+
+<p>所以这不是「JDK 25 的 Serial GC 坏了」，而是新伸缩策略碰上周期性大对象突发时的放大效应。</p>
+
+<p>你的服务会不会也中招？如果对象都小于几十 KB、堆也固定，大概率遇不到。</p>
+
+<h2 id="三条绕行参数怎么选">三条绕行参数怎么选</h2>
+
+<p>急不着升版本时，参数能先止血。我在 25.0.5.1 上把官方 issue 列的 workaround 实测了一遍。</p>
+
+<p>三条路各自要付什么代价？</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>参数</th>
+      <th>中位耗时</th>
+      <th>代价</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">-Xms4g -Xmx4g</code></td>
+      <td>1.950 s</td>
+      <td>常驻 4GB 内存</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">-XX:MaxHeapFreeRatio=100</code></td>
+      <td>3.190 s</td>
+      <td>只禁缩，仍慢 1.7 倍</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">-XX:+UseParallelGC -XX:-UseAdaptiveSizePolicy</code></td>
+      <td>2.753 s</td>
+      <td>关掉自适应，仅 Parallel 可用</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>固定堆最干净：耗时回到 1.95 秒，基本与 21 持平，堆容量始终 3959M。代价也直白，容器得真给它 4GB 内存，内存吃紧的小服务用不起。</p>
+
+<p><code class="language-plaintext highlighter-rouge">-XX:MaxHeapFreeRatio=100</code> 不让 Full GC 缩堆，听起来最省事，实测只从 9.75 秒降到 3.19 秒。</p>
+
+<p>堆仍有 22 个容量档在变动，因为激进扩容那一段没被拦住。</p>
+
+<p>换 ParallelGC 再关掉自适应策略，能降到 2.75 秒。注意 <code class="language-plaintext highlighter-rouge">-XX:-UseAdaptiveSizePolicy</code> 只对 ParallelGC 有意义。</p>
+
+<p>和 <code class="language-plaintext highlighter-rouge">-XX:+UseSerialGC</code> 一起开，启动会报「Multiple garbage collectors selected」。</p>
+
+<p>同样这批代码在 ParallelGC 下，JDK 25 中位 13.934 秒，JDK 21 是 2.155 秒，JDK 26 是 1.615 秒。</p>
+
+<p>两个收集器都中招，说明问题出在共用的堆伸缩思路上。</p>
+
+<p><img src="/imgs/202612/2026-12-24-jdk25-gc-heap-thrash-infographic-1.jpg" alt="现场排查清单" /></p>
+
+<h2 id="修复到哪一步了">修复到哪一步了</h2>
+
+<p>现在到底该升版本，还是先改参数？先看版本，再算内存账。</p>
+
+<p>Parallel 那一半已在 JDK 26 修掉，对应 JDK-8338977「Improve heap resizing heuristics」，本地 26.0.2.1 实测回到 1.670 秒。</p>
+
+<p>Serial 那一半从 JDK-8398934 拆成 JDK-8399608。修复 PR #34434 在 12 月 16 日提交，截至 12 月 22 日仍是 open，目标版本填的是 28。</p>
+
+<p>也就是说，今天跑 JDK 25 LTS 的 SerialGC，官方还没有已发布的补丁。</p>
+
+<p>PR 里的对照数据倒是给了信心：同一复现程序，改前 3.696 秒、峰值 497MiB，改后 1.251 秒、峰值 200.5MiB。</p>
+
+<p>排查顺序可以固定成三步。先看 GC 日志括号里的堆容量是不是反复跳，再对比 <code class="language-plaintext highlighter-rouge">real</code> 与 <code class="language-plaintext highlighter-rouge">sys</code> 确认瓶颈在内核提交内存。</p>
+
+<p>最后按容器内存上限选固定堆、禁缩参数，或者升到 26+。</p>
+
+<p>回头看这次升级，最容易误判的地方是把「变慢」归给 GC 暂停。暂停时间没动，动的是堆容量抖动带来的系统态开销。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ul>
+  <li><a href="https://bugs.openjdk.org/browse/JDK-8398934">JDK-8398934: Serial/Parallel GC wall-time regression</a></li>
+  <li><a href="https://bugs.openjdk.org/browse/JDK-8399608">JDK-8399608: Serial ~3x wall-time regression due to memory thrashing</a></li>
+  <li><a href="https://github.com/openjdk/jdk/pull/34434">openjdk/jdk PR #34434: Serial sizing fix</a></li>
+  <li><a href="https://bugs.openjdk.org/browse/JDK-8338977">JDK-8338977: Parallel Improve heap resizing heuristics</a></li>
+</ul>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="工程实践" /><category term="JDK25" /><category term="SerialGC" /><category term="ParallelGC" /><category term="堆伸缩" /><category term="性能调优" /><summary type="html"><![CDATA[摘要：同一段代码在 JDK 25 上慢 5 倍，GC 暂停却几乎没变。本机交错实测 21、25、26，定位到堆在 247M 与 3959M 间反复扩缩，并给出三条能立刻用的参数和修复进度。]]></summary></entry><entry><title type="html">嵌套事务后，Hibernate 连接丢了</title><link href="https://tangyuewei.com/posts/spring-7-1-supports-nested-required-connection/" rel="alternate" type="text/html" title="嵌套事务后，Hibernate 连接丢了" /><published>2026-12-23T07:43:00+08:00</published><updated>2026-12-23T07:43:00+08:00</updated><id>https://tangyuewei.com/posts/spring-7-1-supports-nested-required-connection</id><content type="html" xml:base="https://tangyuewei.com/posts/spring-7-1-supports-nested-required-connection/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：Spring 7.1.0 里，SUPPORTS 套 REQUIRED 事务后，外层 Hibernate Session 查询就抛空指针。实测定位到 manualDisconnect，7.1.1、7.0.12 已修复。</p>
+</blockquote>
+
+<p>你在维护一个从 Spring 6 升到 7 的服务，用的是 Spring 原生 Hibernate 集成，不是 JPA 的 EntityManager。</p>
+
+<p>某天一个只读的工单统计接口开始抛空指针，堆栈最底下那行是 <code class="language-plaintext highlighter-rouge">StatementPreparerImpl.connection()</code> 返回了 null。</p>
+
+<p>接口本身没改过。它先在 SUPPORTS 作用域里统计一次，中间调了写操作日志的方法，那个方法自己开了 REQUIRED 事务，回来再统计一次。第一次查询没问题，第二次直接炸。</p>
+
+<p>我拿 spring-orm 7.0.11、7.0.12、7.1.0、7.1.1 四个版本跑同一段代码，结果很整齐：7.0.11 和 7.1.0 必炸，7.0.12 和 7.1.1 全过。</p>
+
+<p>根因是挂起事务时一次多余的 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code>，官方已在 12 月 17 日发版修掉。如果你也在用 <code class="language-plaintext highlighter-rouge">SessionFactory.getCurrentSession()</code>，先查依赖树里的 <code class="language-plaintext highlighter-rouge">spring-orm</code> 版本。</p>
+
+<h2 id="一个只读方法怎么就空指针了">一个只读方法，怎么就空指针了</h2>
+
+<p>我把官方 issue 里的复现缩成一段最小代码。外层是 <code class="language-plaintext highlighter-rouge">PROPAGATION_SUPPORTS</code> 加只读，内层 <code class="language-plaintext highlighter-rouge">REQUIRED</code> 往 H2 内存库插一条工单记录，回到外层再数一次。</p>
+
+<div class="language-java highlighter-rouge"><div class="highlight"><pre class="highlight"><code><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno">1
+2
+3
+4
+5
+6
+7
+8
+</pre></td><td class="rouge-code"><pre><span class="n">outer</span><span class="o">.</span><span class="na">setPropagationBehavior</span><span class="o">(</span><span class="no">PROPAGATION_SUPPORTS</span><span class="o">);</span>
+<span class="n">outer</span><span class="o">.</span><span class="na">setReadOnly</span><span class="o">(</span><span class="kc">true</span><span class="o">);</span>
+<span class="n">outer</span><span class="o">.</span><span class="na">executeWithoutResult</span><span class="o">(</span><span class="n">s</span> <span class="o">-&gt;</span> <span class="o">{</span>
+    <span class="kt">long</span> <span class="n">before</span> <span class="o">=</span> <span class="n">openCases</span><span class="o">(</span><span class="n">sf</span><span class="o">);</span>
+    <span class="n">nested</span><span class="o">.</span><span class="na">executeWithoutResult</span><span class="o">(</span><span class="n">n</span> <span class="o">-&gt;</span>
+        <span class="n">sf</span><span class="o">.</span><span class="na">getCurrentSession</span><span class="o">().</span><span class="na">persist</span><span class="o">(</span><span class="k">new</span> <span class="nc">HelpdeskCase</span><span class="o">(</span><span class="s">"CASE-4102"</span><span class="o">)));</span>
+    <span class="kt">long</span> <span class="n">after</span> <span class="o">=</span> <span class="n">openCases</span><span class="o">(</span><span class="n">sf</span><span class="o">);</span>   <span class="c1">// 7.1.0 在这里抛 NPE</span>
+<span class="o">});</span>
+</pre></td></tr></tbody></table></code></pre></div></div>
+
+<p>配套依赖是 Hibernate ORM 7.4.18.Final、H2 2.4.240、JDK 25。只换 <code class="language-plaintext highlighter-rouge">spring-orm</code> 的版本号，其余代码一字不动。</p>
+
+<p>对照组把外层改成 <code class="language-plaintext highlighter-rouge">PROPAGATION_REQUIRED</code>，同样跑一遍。</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>spring-orm</th>
+      <th>外层 REQUIRED</th>
+      <th>外层 SUPPORTS</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>7.0.11</td>
+      <td>before=1, after=2</td>
+      <td>NPE</td>
+    </tr>
+    <tr>
+      <td>7.0.12</td>
+      <td>before=1, after=2</td>
+      <td>before=2, after=3</td>
+    </tr>
+    <tr>
+      <td>7.1.0</td>
+      <td>before=1, after=2</td>
+      <td>NPE</td>
+    </tr>
+    <tr>
+      <td>7.1.1</td>
+      <td>before=1, after=2</td>
+      <td>before=2, after=3</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>报错原文是 <code class="language-plaintext highlighter-rouge">java.lang.NullPointerException: Cannot invoke "java.sql.Connection.prepareStatement(String, int, int)"</code>，因为 <code class="language-plaintext highlighter-rouge">StatementPreparerImpl.connection()</code> 返回了 null。</p>
+
+<p>为什么外层换成 REQUIRED 就没事？内层 REQUIRED 直接加入外层事务，压根没有挂起和恢复这个动作。</p>
+
+<p><img src="/imgs/202612/2026-12-23-spring-7-1-supports-nested-required-connection-diagram-1.png" alt="挂起与恢复路径对照" /></p>
+
+<h2 id="挂起事务时谁把连接抹掉了">挂起事务时，谁把连接抹掉了</h2>
+
+<p>这条链子有三步，每一步都能在源码里对上。</p>
+
+<p>Spring 7.0 起，<code class="language-plaintext highlighter-rouge">SpringSessionContext.currentSession()</code> 用 <code class="language-plaintext highlighter-rouge">sessionFactory.withOptions().connection(DataSourceUtils.getConnection(dataSource)).openSession()</code> 创建 Session。</p>
+
+<p>连接是 Spring 传进去的，Hibernate 这边走的是 <code class="language-plaintext highlighter-rouge">LogicalConnectionProvidedImpl</code>。</p>
+
+<p>内层 REQUIRED 启动前要挂起外层同步，<code class="language-plaintext highlighter-rouge">SpringSessionSynchronization.suspend()</code> 调了 <code class="language-plaintext highlighter-rouge">getJdbcCoordinator().getLogicalConnection().manualDisconnect()</code>。对 Provided 实现来说，这一下就是把内部连接字段置空。</p>
+
+<p>内层提交后，<code class="language-plaintext highlighter-rouge">resume()</code> 只把 SessionHolder 重新绑回线程，没有调 <code class="language-plaintext highlighter-rouge">manualReconnect(...)</code>。Session 还在，连接没了，下一条查询自然拿到 null。</p>
+
+<p>那 JDBC 连接本身被关闭了吗？没有。<code class="language-plaintext highlighter-rouge">DataSourceUtils</code> 的 <code class="language-plaintext highlighter-rouge">ConnectionSynchronization</code> 一直握着这条连接，恢复时照常重绑。</p>
+
+<p>丢的只是 Session 对它的引用，不是数据库连接。这也是报错显得蹊跷的原因：连接池里连接好好的，Hibernate 却说自己没连接。</p>
+
+<p>6.2 为什么没这个问题？6.2 的 <code class="language-plaintext highlighter-rouge">org.springframework.orm.hibernate5.SpringSessionContext</code> 直接用 <code class="language-plaintext highlighter-rouge">sessionFactory.openSession()</code>，连接由 Hibernate 自己管。</p>
+
+<p>挂起时即使调了 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code>，下一条语句 Hibernate 会重新向数据源要一条。升到 7.0 改成外部提供连接之后，这个自愈能力就没了。</p>
+
+<h2 id="官方删掉了哪两行">官方删掉了哪两行</h2>
+
+<p>修复提交 <code class="language-plaintext highlighter-rouge">f1f34d4</code> 的标题是 <code class="language-plaintext highlighter-rouge">Remove manualDisconnect calls for SpringSessionContext alignment</code>。</p>
+
+<p>改动落在 <code class="language-plaintext highlighter-rouge">SpringSessionSynchronization</code> 的 <code class="language-plaintext highlighter-rouge">suspend()</code> 和 <code class="language-plaintext highlighter-rouge">beforeCompletion()</code>，两处 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code> 调用连同相关判断一起删掉。</p>
+
+<p>提交说明写得很直白：这两处是为了宽松 JTA 环境下让 JBoss 的 <code class="language-plaintext highlighter-rouge">on_close</code> 释放模式生效，而 7.0 已经有 <code class="language-plaintext highlighter-rouge">SpringJtaSessionContext</code> 接手，留着不再有用。</p>
+
+<p>同一次提交补了回归测试 <code class="language-plaintext highlighter-rouge">withSuspendedSession()</code>，跑的正是 SUPPORTS 里嵌独立事务、再回外层查 Session 的序列。</p>
+
+<p>删掉挂起时的清理，会不会让连接泄漏？不会。连接由 <code class="language-plaintext highlighter-rouge">DataSourceUtils</code> 的同步机制负责持有和释放，Session 只是借用方，不需要自己再断一次。</p>
+
+<p>修复进了 7.1.1 和 7.0.12，两个版本都在 12 月 17 日发布。</p>
+
+<p>只升 Spring Boot 版本号就够了吗？不一定。这个改动在 <code class="language-plaintext highlighter-rouge">spring-orm</code>，Boot 通过依赖管理决定它的实际版本。</p>
+
+<p>升完用 <code class="language-plaintext highlighter-rouge">mvn dependency:tree -Dincludes=org.springframework:spring-orm</code> 核对解析结果，别只看 pom 里的 Boot 号。</p>
+
+<h2 id="你的项目要不要紧">你的项目要不要紧</h2>
+
+<p>四个条件同时满足才会踩到：</p>
+
+<ul>
+  <li>代码里有 <code class="language-plaintext highlighter-rouge">SessionFactory.getCurrentSession()</code>，且 import 来自 <code class="language-plaintext highlighter-rouge">org.springframework.orm.jpa.hibernate</code>；</li>
+  <li>外层方法跑在 <code class="language-plaintext highlighter-rouge">SUPPORTS</code> 这类没有真实事务的作用域里（默认 <code class="language-plaintext highlighter-rouge">SYNCHRONIZATION_ALWAYS</code>）；</li>
+  <li>中间调了会新开事务的方法；</li>
+  <li>回到外层后还继续用这个 Session 查询。</li>
+</ul>
+
+<p>走 JPA <code class="language-plaintext highlighter-rouge">EntityManager</code> 的应用不受这条路径影响，官方 issue 也只报了原生 Hibernate 集成。</p>
+
+<p><img src="/imgs/202612/2026-12-23-spring-7-1-supports-nested-required-connection-infographic-1.jpg" alt="四步自查清单" /></p>
+
+<p>一时升不了级，怎么绕？把外层 <code class="language-plaintext highlighter-rouge">SUPPORTS</code> 改成 <code class="language-plaintext highlighter-rouge">REQUIRED</code>，内层事务直接加入，不触发挂起；或者把写日志那一步挪到外层作用域结束之后。</p>
+
+<p>代价也明显：外层变成真事务，只读方法也会占住数据库连接，高并发下得算这笔账。</p>
+
+<h2 id="这类坑怎么早点发现">这类坑怎么早点发现</h2>
+
+<p>把现象往前推一步，共性很清楚：挂起和恢复由 Spring 管，Session 里的连接引用由 Hibernate 管，两边各维护一份状态。</p>
+
+<p>7.0 改了连接的来源，却没同步改挂起时的清理动作，于是「挂起—恢复」这条平时不常走的分支断了。</p>
+
+<p>这类回归靠常规单测很难拦住，因为主路径全绿：外层有事务、内层加入、查询正常，只有「无事务的同步作用域 + 嵌套新事务 + 回到外层继续用」这一格会炸。</p>
+
+<p>你可以直接补一条回归测试：按开头那段序列建一个 H2 内存库，跑一次 SUPPORTS 套 REQUIRED，断言第二次查询能返回值。</p>
+
+<p>升级 <code class="language-plaintext highlighter-rouge">spring-orm</code> 前后各跑一遍，比翻 release notes 踏实。</p>
+
+<p>回到开头那个空指针：它不是 Hibernate 连接池出了问题，而是 Spring 7.0 把 Session 改成外部提供连接后，挂起时一次 <code class="language-plaintext highlighter-rouge">manualDisconnect()</code> 抹掉了连接引用，恢复时没人接回去。</p>
+
+<p>四个版本实测对齐了官方结论，7.0.11 与 7.1.0 必现，7.0.12 与 7.1.1 已修。你手上要做的只有两件事，核对 <code class="language-plaintext highlighter-rouge">spring-orm</code> 的实际版本，给 SUPPORTS 嵌套事务补一条回归测试。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>Spring Framework Issue #37693：<a href="https://github.com/spring-projects/spring-framework/issues/37693">https://github.com/spring-projects/spring-framework/issues/37693</a></li>
+  <li>修复提交 f1f34d4：<a href="https://github.com/spring-projects/spring-framework/commit/f1f34d4">https://github.com/spring-projects/spring-framework/commit/f1f34d4</a></li>
+  <li>Spring Framework 7.1 Release Notes：<a href="https://github.com/spring-projects/spring-framework/wiki/Spring-Framework-7.1-Release-Notes">https://github.com/spring-projects/spring-framework/wiki/Spring-Framework-7.1-Release-Notes</a></li>
+  <li>官方 issue 附带的复现仓库：<a href="https://github.com/Voipfuture-GmbH/spring7-SpringSessionContext-PROPAGATION_SUPPORTS-bug">https://github.com/Voipfuture-GmbH/spring7-SpringSessionContext-PROPAGATION_SUPPORTS-bug</a></li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="Java" /><category term="工程实践" /><category term="Spring Framework" /><category term="Hibernate" /><category term="事务传播" /><category term="SessionFactory" /><category term="升级踩坑" /><summary type="html"><![CDATA[摘要：Spring 7.1.0 里，SUPPORTS 套 REQUIRED 事务后，外层 Hibernate Session 查询就抛空指针。实测定位到 manualDisconnect，7.1.1、7.0.12 已修复。]]></summary></entry><entry><title type="html">V 0.5.3：int 从 4 字节变 8 字节</title><link href="https://tangyuewei.com/posts/v-0-5-3-int-width-64bit/" rel="alternate" type="text/html" title="V 0.5.3：int 从 4 字节变 8 字节" /><published>2026-12-22T09:53:26+08:00</published><updated>2026-12-22T09:53:26+08:00</updated><id>https://tangyuewei.com/posts/v-0-5-3-int-width-64bit</id><content type="html" xml:base="https://tangyuewei.com/posts/v-0-5-3-int-width-64bit/"><![CDATA[<blockquote>
+  <p><strong>摘要</strong>：V 0.5.3 把 int 从固定 4 字节改成跟随平台宽度，64 位机器上变 8 字节。我用两版实测：结构体从 8 字节变 16 字节，落盘值 300 从 4 字节变 8 字节。编译器不吭声，数据却变了。文里给出定宽类型改法和核对清单。</p>
+</blockquote>
+
+<p>把 V 从 0.5.2 升到 0.5.3，代码一行没动，编译全过。可程序写出来的二进制文件，比上一版多了一半字节。</p>
+
+<p>我拿两个版本实测了一遍：<code class="language-plaintext highlighter-rouge">sizeof(int)</code> 从 4 变成 8。64 位机器上，int 不再固定 32 位，而是跟着指针宽度走。</p>
+
+<p>它不报错，不崩溃，只是让你写出去的数据悄悄换了形状。</p>
+
+<p>编译过了，是不是就没事了？</p>
+
+<h2 id="编译过了数据却对不上">编译过了，数据却对不上</h2>
+
+<p>先看最直观的一处。同一段结构体，两个版本算出来的大小不一样：</p>
+
+<pre><code class="language-v">struct Packet {
+    flag u8
+    count int
+}
+println('${sizeof(Packet)}')
+</code></pre>
+
+<p>0.5.2 打印 8，0.5.3 打印 16。字段没改，<code class="language-plaintext highlighter-rouge">u8</code> 还是 1 字节，变的是 int。</p>
+
+<p>结构体里多出来的 4 字节，是从 int 身上长出来的。</p>
+
+<p>这事危险就危险在，编译器一个字都不提醒你。旧版写的文件、旧版定义好的网络包、跟 C 库对齐的内存布局，升级后全对不上了。</p>
+
+<p><img src="/imgs/202612/2026-12-22-v-0-5-3-int-width-64bit-diagram-1.png" alt="V 0.5.2 与 0.5.3 的 int 位宽与内存布局对照" /></p>
+
+<h2 id="int-到底变在哪">int 到底变在哪</h2>
+
+<p>官方 CHANGELOG 里有一条写得清楚：V3 让 int 在 64 位目标上变成 i64，32 位目标上是 i32，编号 #28293。</p>
+
+<p>配套还有几条。新增跟随平台宽度的 uint（#28682）；isize 和 usize 弃用，改用 int 和 uint（#31113）。</p>
+
+<p>另外两条是删除：旧 json 模块移除，换 json2（#29112）；byte 类型删除，只留 u8（#29141）。</p>
+
+<p>所以这不是一次改动，是一组。int 变宽只是最显眼的那条。</p>
+
+<p>我把两版的类型宽度量了一遍：</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>类型</th>
+      <th>0.5.2</th>
+      <th>0.5.3</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>int</td>
+      <td>4</td>
+      <td>8</td>
+    </tr>
+    <tr>
+      <td>i32</td>
+      <td>4</td>
+      <td>4</td>
+    </tr>
+    <tr>
+      <td>i64</td>
+      <td>8</td>
+      <td>8</td>
+    </tr>
+    <tr>
+      <td>u8</td>
+      <td>1</td>
+      <td>1</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>要拿确定的宽度，就用 i32、i64、u8 这些定宽类型。它们在两版里一模一样。</p>
+
+<h2 id="同一份数据两个字节数">同一份数据，两个字节数</h2>
+
+<p>心里有个数之后，看落盘这一段。我把整数 300 按 int 的字节数写进文件：</p>
+
+<pre><code class="language-v">n := 300
+for i in 0 .. sizeof(int) {
+    b := u8((n &gt;&gt; (i * 8)) &amp; 0xff)
+    f.write([b])
+}
+</code></pre>
+
+<p>0.5.2 写出 4 字节：<code class="language-plaintext highlighter-rouge">2c 01 00 00</code>。0.5.3 写出 8 字节：<code class="language-plaintext highlighter-rouge">2c 01 00 00 00 00 00 00</code>。</p>
+
+<p>值都是 300，文件长度差了一倍。</p>
+
+<p>这 4 个字节的差，到底会出在哪？</p>
+
+<p>二进制文件格式、定长网络协议、内存映射文件、跨语言 FFI、缓存序列化，这些场景都会踩到。</p>
+
+<p>只要把 int 当成固定宽度来读写，升级后就会错位。</p>
+
+<p>数组也会中招。<code class="language-plaintext highlighter-rouge">[1, 2, 3]</code> 的元素，0.5.2 是 4 字节，0.5.3 是 8 字节。同一段数组，内存占用直接翻倍。</p>
+
+<p>有个细节我得说实话。<code class="language-plaintext highlighter-rouge">sizeof(int)</code> 是 8，不代表你能直接写 30 亿。</p>
+
+<p>我试了 <code class="language-plaintext highlighter-rouge">big := 3000000000</code>，两版都报 overflow。字面量的推断上限没跟着放宽，得显式写 <code class="language-plaintext highlighter-rouge">i64(3000000000)</code>。</p>
+
+<p>反过来看旧版的坑：<code class="language-plaintext highlighter-rouge">i32(3000000000)</code> 在 0.5.2 里静默变成 -1294967296，不报错，值悄悄错了。</p>
+
+<h2 id="哪些地方会踩到">哪些地方会踩到</h2>
+
+<p>要命的不是编译错误。编译错误会拦住你，修完就过。</p>
+
+<p>要命的是那些能跑、结果不对的地方。你升级完，CI 全绿，服务照常起，只是读出来的旧数据对不上了。</p>
+
+<p>哪些项目风险最高？存过二进制文件、跟别的语言通过 FFI 交换过结构体、写过自定义网络协议的。这些地方 int 的宽度就是协议的一部分。</p>
+
+<p>反过来，纯业务代码、只用 JSON 和数据库的项目，影响小得多。JSON 按文本存，宽度变化传不到线上。</p>
+
+<p>那是不是项目里全换成 i64 就万事大吉？也不是。</p>
+
+<p>全换 i64 会改掉所有外部接口的字节约定，等于自己制造一次协议升级。稳妥的做法是：只给跨版本、跨进程、跨语言的数据字段定宽。</p>
+
+<h2 id="升级前核对这几处">升级前核对这几处</h2>
+
+<p>升级前，按这个顺序过一遍：</p>
+
+<ol>
+  <li>搜 <code class="language-plaintext highlighter-rouge">sizeof(int)</code> 和依赖它的字节计算，确认要不要换成定宽类型。</li>
+  <li>找出落盘、网络、FFI 用到的结构体，把 int 字段改成 i32 或 i64。</li>
+  <li>搜 <code class="language-plaintext highlighter-rouge">isize</code>、<code class="language-plaintext highlighter-rouge">usize</code>、<code class="language-plaintext highlighter-rouge">byte</code>，分别换成 int/uint 和 u8。</li>
+  <li>搜 <code class="language-plaintext highlighter-rouge">import json</code>，按 json2 的迁移说明改调用。</li>
+  <li>把 <code class="language-plaintext highlighter-rouge">os.execute</code>、<code class="language-plaintext highlighter-rouge">os.system</code> 换成 <code class="language-plaintext highlighter-rouge">os.exec</code>、<code class="language-plaintext highlighter-rouge">os.system_args</code>，参数是数组。</li>
+</ol>
+
+<p>改完用 <code class="language-plaintext highlighter-rouge">v fmt -w</code> 跑一遍，它会把常见的 byte 和 json 调用自动改写。</p>
+
+<p><img src="/imgs/202612/2026-12-22-v-0-5-3-int-width-64bit-infographic-1.jpg" alt="升级 V 0.5.3 时的五处核对清单" /></p>
+
+<p>回头看这次升级：int 从 4 字节变 8 字节，是 #28293 一条改动；真正麻烦的，是它顺着结构体、数组和落盘文件，一路改掉了数据的形状。</p>
+
+<p>一句话收尾：编译能过只说明语法对，不说明字节没变。动过二进制格式的地方，拿两版各跑一遍，比看报错靠谱。</p>
+
+<h2 id="参考资料">参考资料</h2>
+
+<ol>
+  <li>V 0.5.3 官方发布说明：https://github.com/vlang/v/releases/tag/0.5.3</li>
+  <li>V 官方 CHANGELOG 0.5.3 段（#28293 / #28682 / #31113 / #29112 / #29141）</li>
+  <li>本地实测：v_macos_x86_64 安装包 0.5.2 与 0.5.3，sizeof、结构体布局、数组元素与落盘字节双版本对照</li>
+</ol>]]></content><author><name>唐悦玮</name></author><category term="工程实践" /><category term="V语言" /><category term="V 0.5.3" /><category term="int位宽" /><category term="内存布局" /><category term="升级踩坑" /><summary type="html"><![CDATA[摘要：V 0.5.3 把 int 从固定 4 字节改成跟随平台宽度，64 位机器上变 8 字节。我用两版实测：结构体从 8 字节变 16 字节，落盘值 300 从 4 字节变 8 字节。编译器不吭声，数据却变了。文里给出定宽类型改法和核对清单。]]></summary></entry></feed>
